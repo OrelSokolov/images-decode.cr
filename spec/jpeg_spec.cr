@@ -108,8 +108,9 @@ describe "Images.decode scaled" do
   end
 
   it "produces near-flat averages for flat source regions" do
-    # Scale 4 on the gradient: the top-left block average is near-black,
-    # the bottom-right block average matches the full-res corner pixel.
+    # Scale 4 (DCT-domain reduced IDCT, byte-exact vs libjpeg-turbo):
+    # the top-left output ≈ the near-black block average, the
+    # bottom-right one matches the full-res corner pixel.
     f = Images.decode(read("baseline_420.jpg"), 32, 32).not_nil! # scale 4
     f.width.should eq(25)
     f.height.should eq(16)

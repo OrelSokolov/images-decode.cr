@@ -111,9 +111,23 @@ module Images
         component.x = x
         component.w2 = img.mcu_x * component.horizontal_sample * 8
         component.y = y
+        component.blocks_per_row = img.mcu_x * component.horizontal_sample
         component.quantization_table.copy_from(qt_table)
+        # Scaled decode: the IDCT emits 8//scale samples per block edge,
+        # so width_stride lives in scaled sample space. A component
+        # 2x2-subsampled against the max factors (4:2:0 chroma) gets its
+        # reduced IDCT doubled (libjpeg jdmaster.c "scale up the chroma
+        # components via IDCT scaling rather than upsampling"): the plane
+        # then comes out at full scaled size and needs no upsampling.
+        n = 8 // img.scale
+        if img.scale > 1 &&
+           img.h_max == component.horizontal_sample * 2 &&
+           img.v_max == component.vertical_sample * 2
+          n *= 2
+        end
+        component.idct_block_size = n
         # Initially width_stride holds its horizontal subsampling.
-        component.width_stride *= img.mcu_x * 8
+        component.width_stride *= img.mcu_x * n
       end
 
       # Misaligned sampling-factors workaround: images in the wild with

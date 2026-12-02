@@ -47,9 +47,12 @@ module Images
       # Output bytes written so far by post_process.
       property pixels_written : Int32 = 0
 
-      # Scaled-decode factor (1, 2, 4 or 8): the output is 1/s of the
-      # input dimensions, computed by box-averaging s×s samples in
-      # component space before color conversion.
+      # Scaled-decode factor (1, 2, 4 or 8; power of two): the output is
+      # 1/s of the input dimensions, decoded in the DCT domain
+      # libjpeg-style — each block's IDCT emits (8/s)×(8/s) samples
+      # directly, and upsampling/color conversion run at the reduced
+      # resolution. Sample-space geometry (strides, plane heights)
+      # shrinks accordingly; block-space geometry does not.
       property scale : Int32 = 1
 
       # Maximum progressive scans accepted (DoS guard, as in zune-jpeg).
@@ -241,6 +244,19 @@ module Images
             raise DecodeError.new("Unknown down-sampling method (#{hs},#{vs}), cannot continue")
           end
         end
+
+        # Scaled decode: a component whose subsampling was compensated by
+        # doubling its reduced-IDCT size (see JPEG.setup_component_params)
+        # comes out at full scaled size — mark it as not needing
+        # upsampling, like libjpeg does.
+        if @scale > 1
+          min_n = 8 // @scale
+          @components.each do |comp|
+            if comp.idct_block_size > min_n
+              comp.sample_ratio = SampleRatios::None
+            end
+          end
+        end
       end
 
       # Shared scratch arena: one GC allocation backing every per-component
@@ -313,7 +329,7 @@ module Images
         interleaved = @is_interleaved
         total = 0
         @components.each do |comp|
-          total += comp.width_stride * comp.vertical_sample * 8 # raw_coeff
+          total += comp.width_stride * comp.vertical_sample * comp.idct_block_size # raw_coeff
           if interleaved
             if comp.sample_ratio == SampleRatios::V || comp.sample_ratio == SampleRatios::HV
               total += comp.width_stride * comp.vertical_sample # row
@@ -321,7 +337,7 @@ module Images
             end
             total += comp.vertical_sample * comp.width_stride * comp.sample_ratio.sample # first_row
             if comp.sample_ratio != SampleRatios::None
-              total += comp.width_stride * comp.sample_ratio.sample * comp.fix_an_annoying_bug * 8 # upsample_dest
+              total += comp.width_stride * comp.sample_ratio.sample * comp.fix_an_annoying_bug * comp.idct_block_size # upsample_dest
             end
           end
         end
@@ -332,7 +348,7 @@ module Images
 
         @components.each do |comp|
           comp.needed = true
-          comp.raw_coeff = scratch_take(comp.width_stride * comp.vertical_sample * 8)
+          comp.raw_coeff = scratch_take(comp.width_stride * comp.vertical_sample * comp.idct_block_size)
           if interleaved
             if comp.sample_ratio == SampleRatios::V || comp.sample_ratio == SampleRatios::HV
               comp.row = scratch_take(comp.width_stride * comp.vertical_sample)
@@ -343,7 +359,7 @@ module Images
             comp.first_row_upsample_dest = first
             if comp.sample_ratio != SampleRatios::None
               comp.upsample_dest =
-                scratch_take(comp.width_stride * comp.sample_ratio.sample * comp.fix_an_annoying_bug * 8)
+                scratch_take(comp.width_stride * comp.sample_ratio.sample * comp.fix_an_annoying_bug * comp.idct_block_size)
             end
           end
         end
@@ -360,7 +376,9 @@ module Images
         @sub_sample_ratio = SampleRatios::None
         @is_interleaved = false
         @components[0].vertical_sample = 1
-        @components[0].width_stride = ((width + 7) // 8) * 8
+        @components[0].width_stride = ((width + 7) // 8) * (8 // @scale)
+        @components[0].idct_block_size = 8 // @scale
+        @components[0].blocks_per_row = (width + 7) // 8
         @components[0].horizontal_sample = 1
       end
     end

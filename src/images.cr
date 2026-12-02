@@ -7,7 +7,7 @@
 # Public API:
 #
 #   Images.decode(bytes)              # -> Images::Frame? (RGBA8)
-#   Images.decode(bytes, max_w, max_h) # scaled decode (1/2..1/8)
+#   Images.decode(bytes, max_w, max_h) # scaled decode (1/2..1/8, DCT-domain)
 #   Images.probe(bytes)               # -> {width, height} without decode
 #   Images.sniff(bytes)               # -> Symbol? format
 

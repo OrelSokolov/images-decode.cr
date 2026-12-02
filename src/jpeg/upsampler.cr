@@ -38,6 +38,21 @@ module Images
         out[output.size - 1] = i_last1
       end
 
+      # Horizontal replication (libjpeg h2v1_upsample): each input
+      # sample is emitted twice.
+      private def upsample_horizontal_box(input : Slice(Int16),
+                                          output : Slice(Int16)) : Nil
+        inp = input.to_unsafe
+        out = output.to_unsafe
+        i = 0
+        while i < input.size
+          v = inp[i]
+          out[i * 2] = v
+          out[i * 2 + 1] = v
+          i += 1
+        end
+      end
+
       # Vertical: for both output rows the input row carries weight 3;
       # the far neighbor (row above for the top row, row below for the
       # bottom one) carries weight 1.
@@ -72,11 +87,21 @@ module Images
       end
 
       # Per-MCU upsampling orchestration — port of worker.upsample.
-      # Handles vertical carry-over across MCU boundaries.
+      # Handles vertical carry-over across MCU boundaries. `fancy` is
+      # false at 1/8 scaling (one IDCT sample per block edge): libjpeg
+      # disables the triangle filter there (jdsample.c: jdmainct cannot
+      # provide context rows when min_DCT_scaled_size is 1) and uses
+      # plain replication, which needs no carry-over.
       def upsample(component : Components, mcu_height : Int32, i : Int32,
-                   upsampler_scratch_space : Slice(Int16), has_vertical_sample : Bool) : Nil
+                   upsampler_scratch_space : Slice(Int16),
+                   has_vertical_sample : Bool, fancy : Bool = true) : Nil
         case component.sample_ratio
         in SampleRatios::V, SampleRatios::HV
+          unless fancy
+            box_upsample_v_hv(component)
+            return
+          end
+
           # Upsampling the last MCU row needs the next MCU's first row,
           # which is not decoded yet: carry coefficients over and finish
           # the previous row when the next MCU arrives.
@@ -99,6 +124,7 @@ module Images
 
           stride = component.width_stride * component.vertical_sample
           stop_offset = component.raw_coeff.size // component.width_stride
+
           pos = 0
           while pos < stop_offset
             curr_row = component.raw_coeff[pos * component.width_stride, component.width_stride]
@@ -140,6 +166,20 @@ module Images
             pos += 1
           end
         in SampleRatios::H
+          unless fancy
+            # Replication without context rows.
+            raw_coeff = component.raw_coeff
+            dest_coeff = component.upsample_dest
+            row_stride = component.width_stride
+            pos = 0
+            while pos * row_stride < raw_coeff.size
+              upsample_horizontal_box(raw_coeff[pos * row_stride, row_stride],
+                dest_coeff[pos * row_stride * 2, row_stride * 2])
+              pos += 1
+            end
+            return
+          end
+
           if has_vertical_sample
             # Save the last MCU row for boundary handling when some other
             # component is vertically sampled (misaligned factors).
@@ -160,6 +200,34 @@ module Images
           end
         in SampleRatios::None
           # nothing
+        end
+      end
+
+      # Vertical (and, for HV, horizontal) replication — libjpeg
+      # h1v2_upsample/h2v2_upsample: every input row is emitted twice,
+      # and for HV every input sample twice as well.
+      private def box_upsample_v_hv(component : Components) : Nil
+        raw = component.raw_coeff
+        stride = component.width_stride
+        dest = component.upsample_dest
+        sample = component.sample_ratio.sample
+        horizontal = component.sample_ratio == SampleRatios::HV
+
+        rows = raw.size // stride
+        pos = 0
+        rows.times do
+          row = raw[pos, stride]
+          # Offset of this input row's output row pair.
+          d = pos * sample
+          if horizontal
+            out_len = stride * 2
+            upsample_horizontal_box(row, dest[d, out_len])
+            dest[d + out_len, out_len].copy_from(dest[d, out_len])
+          else
+            dest[d, stride].copy_from(row)
+            dest[d + stride, stride].copy_from(row)
+          end
+          pos += stride
         end
       end
 

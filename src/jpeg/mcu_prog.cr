@@ -141,7 +141,7 @@ module Images
                 stream.eob_run -= 1
                 next
               end
-              start = 64 * (j + i * (comp.width_stride // 8))
+              start = 64 * (j + i * comp.blocks_per_row)
               data = block[k][start, 64]
 
               if @spec_start == 0
@@ -198,7 +198,7 @@ module Images
             scans << DCScan.new(component,
               @dc_huffman_tables[component.dc_huff_table].not_nil!,
               block[n], component.horizontal_sample, component.vertical_sample,
-              component.width_stride // 8)
+              component.blocks_per_row)
           end
 
           # Interleaved scan. Components shall not be interleaved in
@@ -266,6 +266,9 @@ module Images
             next unless component.needed
 
             qt_table = component.quantization_table
+            # IDCT samples per block edge for this component (doubled
+            # when its subsampling is compensated by IDCT scaling).
+            n = component.idct_block_size
 
             # The component block holds the whole channel; split it
             # evenly per MCU row.
@@ -273,13 +276,13 @@ module Images
             start = i * step
 
             slice = block[position][start, step]
-            mcu_x_comp = component.width_stride // 8
+            mcu_x_comp = component.blocks_per_row
 
             component.vertical_sample.times do |k|
               mcu_x_comp.times do |j|
-                # After writing a single stride, skip 8 rows.
-                width_stride = k * 8 * component.width_stride
-                blk_start = j * 64 + width_stride
+                # Block (k, j): k block-rows down the coefficient store;
+                # the pixel plane advances a full IDCT row per block row.
+                blk_start = (k * component.blocks_per_row + j) * 64
 
                 # Dequantize; track whether any AC survives (non-zero
                 # after quantization) for the IDCT shortcut.
@@ -296,12 +299,12 @@ module Images
                   x += 1
                 end
 
-                IDCT.idct_int(tmp, component.raw_coeff.to_unsafe + component.idct_pos,
+                IDCT.idct_block(n, tmp, component.raw_coeff.to_unsafe + component.idct_pos,
                   component.width_stride, has_ac)
-                component.idct_pos += 8
+                component.idct_pos += n
               end
-              # After every write of 8, skip 7: IDCT writes stride-wise.
-              component.idct_pos += 7 * component.width_stride
+              # IDCT rows advance stride-wise; skip to the next block row.
+              component.idct_pos += (n - 1) * component.width_stride
             end
             component.idct_pos = 0
           end

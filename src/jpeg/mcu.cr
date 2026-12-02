@@ -19,11 +19,12 @@ module Images
 
       # Per-scan component state for the baseline MCU loop: everything
       # the per-block loop needs, resolved once per decode instead of
-      # once per MCU.
+      # once per MCU. `n` is the component's IDCT block edge in samples
+      # (8 unscaled, 8//scale reduced, doubled for compensated chroma).
       record BLComp, comp : Components, dc_table : HuffmanTable,
                       ac_table : HuffmanTable, qt_table : Slice(Int32),
                       raw : Pointer(Int16), stride : Int32,
-                      hs : Int32, vs : Int32, needed : Bool
+                      hs : Int32, vs : Int32, needed : Bool, n : Int32
 
       # Decode MCUs and carry out post processing — the main hot path.
       def decode_mcu_ycbcr_baseline(pixels : Bytes) : Nil
@@ -73,7 +74,7 @@ module Images
             @ac_huffman_tables[comp.ac_huff_table % MAX_COMPONENTS].not_nil!,
             comp.quantization_table, comp.raw_coeff.to_unsafe,
             comp.width_stride, comp.horizontal_sample, comp.vertical_sample,
-            comp.needed)
+            comp.needed, comp.idct_block_size)
         end
 
         mcu_height.times do |i|
@@ -95,6 +96,7 @@ module Images
             dc_table = bl.dc_table
             ac_table = bl.ac_table
             qt_table = bl.qt_table
+            n = bl.n
 
             bl.vs.times do |v_samp|
               bl.hs.times do |h_samp|
@@ -105,11 +107,11 @@ module Images
                   qt_table, tmp, bl.comp)
 
                 if bl.needed
-                  c2 = v_samp * 8
-                  c3 = ((j * bl.hs) + h_samp) * 8
+                  c2 = v_samp * n
+                  c3 = ((j * bl.hs) + h_samp) * n
                   idct_position = bl.stride * c2 + c3
 
-                  IDCT.idct_int(tmp, bl.raw + idct_position,
+                  IDCT.idct_block(n, tmp, bl.raw + idct_position,
                     bl.stride, has_ac)
                 end
               end
@@ -157,9 +159,13 @@ module Images
 
       # Build the per-decode sample-plane arrays and the vertical-
       # sampling flag used by post_process (avoids per-MCU-row
-      # allocations of Array#map).
+      # allocations of Array#map). At 1/8 scaling (one IDCT sample per
+      # block edge) upsampling is plain replication, which needs no
+      # context rows — so no vertical carry-over either (libjpeg does
+      # the same, see jdsample.c's do_fancy check).
       def setup_post_process_state : Nil
-        @any_vertical_sample = @components.any? { |c|
+        fancy = 8 // @scale > 1
+        @any_vertical_sample = fancy && @components.any? { |c|
           c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V
         }
         @conv_samples = @components.map { |c|
@@ -173,27 +179,35 @@ module Images
       def post_process(pixels : Bytes, i : Int32, mcu_height : Int32, width : Int32,
                        padded_width : Int32, upsampler_scratch_space : Slice(Int16)) : Nil
         px = @pixels_written
+        # Samples per block edge: rows per MCU row scale with it.
+        n = 8 // @scale
 
         is_vertically_sampled = @any_vertical_sample
 
-        comp_len = @components.size
-
         if @is_interleaved
+          # Triangle-filter ("fancy") upsampling only when the IDCT emits
+          # more than one sample per block edge; at 1/8 the upsampler
+          # replicates without context rows.
+          fancy = 8 // @scale > 1
           @components.each do |comp|
-            Upsampler.upsample(comp, mcu_height, i, upsampler_scratch_space, is_vertically_sampled)
+            Upsampler.upsample(comp, mcu_height, i, upsampler_scratch_space,
+              is_vertically_sampled, fancy)
           end
 
           if is_vertically_sampled
             if i > 0
               # Write the carried-over last row of the previous MCU.
               px = run_color_conv(px, pixels, @coeff * @v_max, @conv_first_samples,
-                comp_len, width, padded_width)
+                width, padded_width)
             end
 
-            # Save the last row for the next upsampling round.
+            # Save the last row for the next upsampling round. Only
+            # unsampled planes carry final pixels here — V/HV planes
+            # are rewritten by the finish pass of the next MCU's
+            # upsample before anything reads them back.
             @components.each do |component|
-              if component.sample_ratio != SampleRatios::H
-                size = component.vertical_sample * component.width_stride * component.sample_ratio.sample
+              if component.sample_ratio == SampleRatios::None
+                size = component.vertical_sample * component.width_stride
                 last_bytes = component.raw_coeff[component.raw_coeff.size - size, size]
                 component.first_row_upsample_dest.copy_from(last_bytes)
               end
@@ -203,13 +217,13 @@ module Images
           # Until the last MCU, the final stride is not upsampled yet
           # (no row below), so it is processed one iteration later.
           is_last_considered = is_vertically_sampled && (i != mcu_height - 1)
-          num_iters = (8 - (is_last_considered ? 1 : 0)) * @coeff * @v_max
+          num_iters = (n - (is_last_considered ? 1 : 0)) * @coeff * @v_max
 
           px = run_color_conv(px, pixels, num_iters, @conv_samples,
-            comp_len, width, padded_width)
+            width, padded_width)
         else
-          px = run_color_conv(px, pixels, 8 * @coeff, @conv_samples,
-            comp_len, width, padded_width)
+          px = run_color_conv(px, pixels, n * @coeff, @conv_samples,
+            width, padded_width)
         end
 
         @pixels_written = px
@@ -218,12 +232,17 @@ module Images
       # Convert `num_iters` rows of sample planes into RGBA output rows
       # starting at byte offset `px`; returns the new offset.
       private def run_color_conv(px : Int32, pixels : Bytes, num_iters : Int32,
-                                 samples : Array(Slice(Int16)), comp_len : Int32,
+                                 samples : Array(Slice(Int16)),
                                  width : Int32, padded_width : Int32) : Int32
-        return scaled_color_conv(px, pixels, num_iters, samples, comp_len,
-          width, padded_width) if @scale > 1
-
         out_comp = 4
+        if (s = @scale) > 1
+          # DCT-domain scaled planes: the IDCT already emitted 1/s
+          # blocks and upsampling ran in scaled sample space, so
+          # convert directly at the reduced resolution.
+          width = (width + s - 1) // s
+          padded_width = padded_width // s
+        end
+
         avail = (pixels.size - px) // (width * out_comp)
         avail = 0 if avail < 0
         sample_rows = samples[0].size // padded_width
@@ -233,79 +252,6 @@ module Images
         ColorConvert.color_convert_rows(samples, @input_colorspace, pixels,
           px, iters, width, padded_width)
         px + iters * width * out_comp
-      end
-
-      # Scaled decode: box-average s×s sample groups in component space
-      # (before color conversion), emitting one output row per s input
-      # rows. Rows arrive in order across calls, so accumulation state
-      # lives on the decoder.
-      @scale_sum : Array(Slice(Int32)) = Array(Slice(Int32)).new(0)
-      @scale_avg : Array(Slice(Int16)) = Array(Slice(Int16)).new(0)
-      @scale_count : Int32 = 0
-
-      private def scaled_color_conv(px : Int32, pixels : Bytes, num_iters : Int32,
-                                    samples : Array(Slice(Int16)), comp_len : Int32,
-                                    width : Int32, padded_width : Int32) : Int32
-        s = @scale
-        width_out = (width + s - 1) // s
-        # padded_width is a multiple of 8 (or 16), hence divisible by s.
-        padded_out = padded_width // s
-        out_comp = 4
-
-        # (Re)size accumulation state if this is the first call.
-        if @scale_sum.size != comp_len || @scale_sum[0].size != padded_width
-          @scale_sum = Array.new(comp_len) { Slice(Int32).new(padded_width, 0) }
-          @scale_avg = Array.new(comp_len) { Slice(Int16).new(padded_out, 0) }
-          @scale_count = 0
-        end
-
-        div = s * s
-
-        pos = 0
-        while pos < num_iters
-          # Stop when the output buffer is full.
-          break if px + width_out * out_comp > pixels.size
-
-          # Accumulate one input row.
-          comp_len.times do |j|
-            row = samples[j].to_unsafe + pos * padded_width
-            sum_row = @scale_sum[j]
-            k = 0
-            while k < padded_width
-              sum_row[k] = sum_row.unsafe_fetch(k) + row[k]
-              k += 1
-            end
-          end
-          @scale_count += 1
-          pos += 1
-
-          next unless @scale_count == s
-
-          # Emit one averaged output row.
-          comp_len.times do |j|
-            sum_row = @scale_sum[j].to_unsafe
-            out_row = @scale_avg[j].to_unsafe
-            i = 0
-            while i < padded_out
-              acc = 0
-              base = i * s
-              c = 0
-              while c < s
-                acc += sum_row[base + c]
-                c += 1
-              end
-              out_row[i] = ((acc + div // 2) // div).to_i16!
-              i += 1
-            end
-          end
-          comp_len.times { |j| @scale_sum[j].fill(0) }
-          @scale_count = 0
-
-          ColorConvert.color_convert_rows(@scale_avg, @input_colorspace, pixels,
-            px, 1, width_out, padded_out)
-          px += width_out * out_comp
-        end
-        px
       end
     end
   end

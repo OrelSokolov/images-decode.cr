@@ -4,3 +4,6 @@
 /lib/
 /shards.lock
 /.shards/
+/build/
+/images
+/images.dwarf

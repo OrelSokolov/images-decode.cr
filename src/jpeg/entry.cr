@@ -4,8 +4,9 @@ module Images
   module JPEG
     # Decode a JPEG to an RGBA8 frame; nil = undecodable.
     # When `max_w`/`max_h` are given, the decoder may produce a smaller
-    # frame (1/2, 1/4 or 1/8 of the dimensions, box-averaged) instead of
-    # the full-resolution image.
+    # frame (1/2, 1/4 or 1/8 of the dimensions) decoded in the DCT
+    # domain — a reduced-size IDCT emits each block at 8/s samples
+    # directly, libjpeg-style (see README "Scaled decode").
     def self.decode(bytes : Bytes, max_w : Int32? = nil, max_h : Int32? = nil) : Frame?
       decoder = JpegDecoder.new(bytes)
       decoder.decode_headers
@@ -31,7 +32,7 @@ module Images
     # output still COVERS min_w×min_h (a display box — the caller
     # shows the frame at at least that size and must not upscale a
     # texture). Falls to the full frame when even the full size is
-    # smaller than the box. Box-averaged like #decode.
+    # smaller than the box. DCT-domain scaled like #decode.
     def self.decode_at_least(bytes : Bytes, min_w : Int32,
                              min_h : Int32) : Frame?
       decoder = JpegDecoder.new(bytes)

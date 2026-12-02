@@ -50,6 +50,16 @@ module Images
       property w2 : Int32 = 0
       property y : Int32 = 0
       property sample_ratio : SampleRatios = SampleRatios::None
+      # IDCT output edge length in samples for this component's blocks
+      # (8 unscaled; 8//scale when scaled, doubled for components whose
+      # subsampling is compensated by IDCT scaling — see
+      # JPEG.setup_component_params). Sample-space geometry (width_stride,
+      # plane heights) derives from it; block-space geometry does not.
+      property idct_block_size : Int32 = 8
+      # Blocks per plane row (coefficient-store stride in 8x8-block
+      # units). Unlike width_stride this is block space and never
+      # shrinks under scaled decoding.
+      property blocks_per_row : Int32 = 0
       # Copes with images whose chroma sampling is misaligned relative to Y
       # (see the zune-jpeg comment about horizontal subsampling oddities).
       property fix_an_annoying_bug : Int32 = 1

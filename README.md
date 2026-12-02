@@ -35,8 +35,10 @@ MJPEG (missing-DHT injection), best-effort decoding of corrupt files.
 - Truncated images decode best-effort (never raise) or return `nil`.
 
 `tools/` holds the conformance harness: `gen_corpus.py` (PIL-generated
-corpus), `ref_decode.c` (stb_image reference), `compare.py`, and a Rust
-zune-jpeg dumper. `crystal spec` runs the golden-value specs.
+corpus), `gen_scaled_ref.py` (libjpeg-turbo scaled-decode references
+via PIL draft mode, diffed with `dump_scaled_corpus.cr`), `ref_decode.c`
+(stb_image reference), `compare.py`, and a Rust zune-jpeg dumper.
+`crystal spec` runs the golden-value specs.
 
 ## API
 
@@ -125,6 +127,11 @@ zune-jpeg port):
   standard Annex-K tables are built once per process and shared;
 - the decoder tracks whether a block has non-zero AC coefficients
   during entropy decode, so flat blocks skip the full IDCT;
+- scaled decode is true DCT-domain scaling: reduced-size IDCT kernels
+  (`jidctred.c` port) chosen per component (4:2:0 chroma doubles its
+  IDCT size to cancel subsampling, as in libjpeg), with sample-space
+  plane geometry derived from the per-component block size while
+  coefficient-store geometry stays in block space;
 - the progressive interleaved-DC scan and the baseline MCU loop
   resolve their per-scan state (Huffman tables, component planes,
   sampling strides) once per scan instead of once per block — the
@@ -136,19 +143,46 @@ zune-jpeg port):
 
 ## Scaled decode (thumbnails)
 
-`Images.decode(bytes, max_w, max_h)` may return a 1/2, 1/4 or 1/8 frame:
-s×s samples are box-averaged in component space (before color
-conversion), so output memory and color-conversion cost drop by s².
-Entropy decoding and the IDCT still run at full resolution — the output
-matches a box-average of the full decode (mean error ≈ 0.04). True
-scaled-IDCT kernels (libjpeg-style, skipping high frequencies) are
-future work.
+`Images.decode(bytes, max_w, max_h)` may return a 1/2, 1/4 or 1/8 frame,
+decoded **in the DCT domain, libjpeg-style**: each block's IDCT is a
+reduced-size transform (a faithful port of libjpeg's `jidctred.c` —
+4x4, 2x2 or DC-only output straight from the coefficients), so the
+per-block transform cost and the component-plane memory drop with the
+scale instead of paying for a full-resolution IDCT and averaging
+afterwards.
+
+Component planes, upsampling and color conversion all run at the
+reduced resolution. Two structural behaviors are ported from libjpeg so
+the output matches it:
+
+- 4:2:0 chroma is decoded with a **doubled reduced-IDCT size**
+  (libjpeg `jdmaster.c` "scale up the chroma components via IDCT
+  scaling rather than upsampling") — the chroma plane comes out at
+  full scaled size, so it needs no upsampling at all;
+- at 1/8 the triangle-filter upsampling is replaced by plain
+  replication (libjpeg disables fancy upsampling when the minimum DCT
+  output is one sample — no context rows exist there).
+
+Conformance against libjpeg-turbo (PIL draft mode, `tools/gen_scaled_ref.py`):
+
+- **byte-exact** on 4:2:0, 4:4:4, grayscale and CMYK at every scale
+  (progressive included), and on 4:2:2 at 1/8;
+- 4:2:2 at 1/2–1/4 matches to the same ±1–2 rounding accuracy as the
+  full-resolution decode (the zune-style fancy-upsample kernels differ
+  from libjpeg's in edge/rounding minutiae — a pre-existing property
+  of the full-res path, not of the scaling).
+
+Throughput gain vs full decode (the IDCT share of the pipeline shrinks
+with N; entropy decoding does not): baseline 4:2:0 photos decode ~2×
+faster at 1/2, ~3.2× at 1/4, ~5× at 1/8. Progressive files are
+Huffman-bound — ~1.3–1.6× at 1/4–1/8, the same ceiling libjpeg has.
 
 ## Status
 
 - [x] JPEG decode (baseline, progressive, CMYK/YCCK, restart markers)
 - [x] Conformance harness + specs
-- [x] Scaled decode (1/2, 1/4, 1/8) for thumbnails
+- [x] Scaled decode (1/2, 1/4, 1/8) for thumbnails — DCT-domain
+      reduced-size IDCT, byte-exact vs libjpeg-turbo on 4:2:0
 - [ ] PNG (zune-png port) and BMP/GIF/QOI codecs
 - [ ] WebP/HEIC: sniff-only (pure ports of VP8/AV1 are out of scope;
       optional bindings may come later)
