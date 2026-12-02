@@ -3,6 +3,12 @@
 module Images
   module JPEG
     class JpegDecoder
+      # Hoisted per-scan state for the interleaved progressive DC
+      # loop: everything the per-block loop needs, read once per scan
+      # instead of once per block.
+      record DCScan, comp : Components, table : HuffmanTable,
+                     blk : Slice(Int16), hs : Int32, vs : Int32, stride : Int32
+
       # Decode a progressive image; stops on hard errors, returns
       # best-effort output for truncated scans.
       def decode_mcu_ycbcr_progressive(pixels : Bytes) : Nil
@@ -122,6 +128,12 @@ module Images
             mcu_height = @mcu_y
           end
 
+          # Non-interleaved loop kept in its original shape (per-block
+          # table resolution, branches on the scan-type fields):
+          # hoisting the table/stride locals across this loop costs
+          # measurable register pressure against the inlined bitstream
+          # code, unlike the interleaved DC loop below where hoisting
+          # into records measured a clear win.
           mcu_height.times do |i|
             mcu_width.times do |j|
               if @spec_start != 0 && @succ_high == 0 && stream.eob_run > 0
@@ -168,8 +180,12 @@ module Images
             raise DecodeError.new("Can't merge dc and AC corrupt jpeg")
           end
 
-          # Pre-checks (allocation-free inner loop below).
-          @num_scans.times do |k|
+          # Pre-checks + per-scan invariants (component, table, store,
+          # strides) hoisted into one record per scan so the block
+          # loop reads only locals.
+          num_scans = @num_scans
+          scans = Array(DCScan).new(num_scans)
+          num_scans.times do |k|
             n = @z_order[k]
             if n >= @components.size
               raise DecodeError.new("Cannot find component #{n}, corrupt image")
@@ -179,38 +195,54 @@ module Images
                @dc_huffman_tables[component.dc_huff_table].nil?
               raise DecodeError.new("No huffman table for component:#{component.dc_huff_table}")
             end
+            scans << DCScan.new(component,
+              @dc_huffman_tables[component.dc_huff_table].not_nil!,
+              block[n], component.horizontal_sample, component.vertical_sample,
+              component.width_stride // 8)
           end
 
           # Interleaved scan. Components shall not be interleaved in
           # progressive mode except for the DC coefficients of the
           # first scan.
-          @mcu_y.times do |i|
-            @mcu_x.times do |j|
-              @num_scans.times do |k|
-                n = @z_order[k]
-                component = @components[n]
-                huff_table = @dc_huffman_tables[component.dc_huff_table].not_nil!
+          mcu_x = @mcu_x
+          mcu_y = @mcu_y
 
-                component.vertical_sample.times do |v_samp|
-                  component.horizontal_sample.times do |h_samp|
-                    x2 = j * component.horizontal_sample + h_samp
-                    y2 = i * component.vertical_sample + v_samp
-                    position = 64 * (x2 + y2 * component.width_stride // 8)
-
-                    data = block[n][position, 1]
-
-                    if @succ_high == 0
-                      stream.decode_prog_dc_first(@stream, huff_table, data, component)
-                    else
-                      stream.decode_prog_dc_refine(@stream, data)
+          if @succ_high == 0
+            mcu_y.times do |i|
+              mcu_x.times do |j|
+                num_scans.times do |k|
+                  scan = scans.unsafe_fetch(k)
+                  scan.vs.times do |v_samp|
+                    y2 = (i * scan.vs + v_samp) * scan.stride
+                    scan.hs.times do |h_samp|
+                      position = 64 * (j * scan.hs + h_samp + y2)
+                      stream.decode_prog_dc_first(@stream, scan.table,
+                        scan.blk[position, 1], scan.comp)
                     end
                   end
                 end
+                # Wrapping subtraction: underflow gives a huge number that
+                # simply never matches the restart countdown.
+                @todo = @todo &- 1
+                handle_rst(stream) if @todo == 0
               end
-              # Wrapping subtraction: underflow gives a huge number that
-              # simply never matches the restart countdown.
-              @todo = @todo &- 1
-              handle_rst(stream) if @todo == 0
+            end
+          else
+            mcu_y.times do |i|
+              mcu_x.times do |j|
+                num_scans.times do |k|
+                  scan = scans.unsafe_fetch(k)
+                  scan.vs.times do |v_samp|
+                    y2 = (i * scan.vs + v_samp) * scan.stride
+                    scan.hs.times do |h_samp|
+                      position = 64 * (j * scan.hs + h_samp + y2)
+                      stream.decode_prog_dc_refine(@stream, scan.blk[position, 1])
+                    end
+                  end
+                end
+                @todo = @todo &- 1
+                handle_rst(stream) if @todo == 0
+              end
             end
           end
         end

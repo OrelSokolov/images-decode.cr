@@ -124,7 +124,15 @@ zune-jpeg port):
   table) and are cached process-wide keyed by the raw DHT payload —
   standard Annex-K tables are built once per process and shared;
 - the decoder tracks whether a block has non-zero AC coefficients
-  during entropy decode, so flat blocks skip the full IDCT.
+  during entropy decode, so flat blocks skip the full IDCT;
+- the progressive interleaved-DC scan and the baseline MCU loop
+  resolve their per-scan state (Huffman tables, component planes,
+  sampling strides) once per scan instead of once per block — the
+  interleaved DC loop hoists it into per-scan `DCScan` records,
+  removing five bounds-checked lookups per block. Per-scan-type loop
+  specialization of the non-interleaved scans was tried and reverted:
+  with the bitstream code inlined, the duplicated loop bodies cost
+  more in register pressure than the hoisted branches save.
 
 ## Scaled decode (thumbnails)
 

@@ -17,6 +17,14 @@ module Images
         end
       end
 
+      # Per-scan component state for the baseline MCU loop: everything
+      # the per-block loop needs, resolved once per decode instead of
+      # once per MCU.
+      record BLComp, comp : Components, dc_table : HuffmanTable,
+                      ac_table : HuffmanTable, qt_table : Slice(Int32),
+                      raw : Pointer(Int16), stride : Int32,
+                      hs : Int32, vs : Int32, needed : Bool
+
       # Decode MCUs and carry out post processing — the main hot path.
       def decode_mcu_ycbcr_baseline(pixels : Bytes) : Nil
         JPEG.setup_component_params(self)
@@ -57,40 +65,52 @@ module Images
         @pixels_written = 0
         setup_post_process_state
 
+        # Resolve per-component invariants (Huffman tables, planes,
+        # strides) once: they do not change for the whole scan.
+        blcomps = @components.map do |comp|
+          BLComp.new(comp,
+            @dc_huffman_tables[comp.dc_huff_table % MAX_COMPONENTS].not_nil!,
+            @ac_huffman_tables[comp.ac_huff_table % MAX_COMPONENTS].not_nil!,
+            comp.quantization_table, comp.raw_coeff.to_unsafe,
+            comp.width_stride, comp.horizontal_sample, comp.vertical_sample,
+            comp.needed)
+        end
+
         mcu_height.times do |i|
           # Overreads beyond a threshold mean a truncated image;
           # best-effort returns what was decoded.
           break if stream.overread_by > 37
 
-          decode_mcu_width(mcu_width, tmp, stream)
+          decode_mcu_width(mcu_width, blcomps, tmp, stream)
           post_process(pixels, i, mcu_height, width, padded_width, upsampler_scratch_space)
         end
 
         release_plane_arena
       end
 
-      def decode_mcu_width(mcu_width : Int32, tmp : Slice(Int32), stream : BitStream) : Nil
+      def decode_mcu_width(mcu_width : Int32, blcomps : Array(BLComp),
+                            tmp : Slice(Int32), stream : BitStream) : Nil
         mcu_width.times do |j|
-          @components.each do |component|
-            dc_table = @dc_huffman_tables[component.dc_huff_table % MAX_COMPONENTS].not_nil!
-            ac_table = @ac_huffman_tables[component.ac_huff_table % MAX_COMPONENTS].not_nil!
-            qt_table = component.quantization_table
+          blcomps.each do |bl|
+            dc_table = bl.dc_table
+            ac_table = bl.ac_table
+            qt_table = bl.qt_table
 
-            component.vertical_sample.times do |v_samp|
-              component.horizontal_sample.times do |h_samp|
+            bl.vs.times do |v_samp|
+              bl.hs.times do |h_samp|
                 # decode_mcu_block expects a zeroed block.
                 tmp.fill(0)
 
                 has_ac = stream.decode_mcu_block(@stream, dc_table, ac_table,
-                  qt_table, tmp, component)
+                  qt_table, tmp, bl.comp)
 
-                if component.needed
+                if bl.needed
                   c2 = v_samp * 8
-                  c3 = ((j * component.horizontal_sample) + h_samp) * 8
-                  idct_position = component.width_stride * c2 + c3
+                  c3 = ((j * bl.hs) + h_samp) * 8
+                  idct_position = bl.stride * c2 + c3
 
-                  IDCT.idct_int(tmp, component.raw_coeff.to_unsafe + idct_position,
-                    component.width_stride, has_ac)
+                  IDCT.idct_int(tmp, bl.raw + idct_position,
+                    bl.stride, has_ac)
                 end
               end
             end
