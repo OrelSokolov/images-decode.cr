@@ -55,12 +55,14 @@ module Images
         (b0.to_u16 << 8) | b1
       end
 
+      # Fast 32-bit big-endian read for the bitstream refill path:
+      # one bounds check, then an unchecked load (reads past the end
+      # return 0, preserving the lenient get_u8 semantics).
       def get_u32_be : UInt32
-        b0 = get_u8.to_u32
-        b1 = get_u8.to_u32
-        b2 = get_u8.to_u32
-        b3 = get_u8.to_u32
-        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        return 0_u32 if @pos + 4 > @data.size
+        p = @data.to_unsafe + @pos
+        @pos += 4
+        (p[0].to_u32 << 24) | (p[1].to_u32 << 16) | (p[2].to_u32 << 8) | p[3].to_u32
       end
 
       def has?(n : Int) : Bool

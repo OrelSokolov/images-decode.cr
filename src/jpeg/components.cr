@@ -90,15 +90,10 @@ module Images
         @id = id_byte
       end
 
-      # Allocate carry-over space needed by vertical upsampling.
-      def setup_upsample_scanline : Nil
-        @row = Slice(Int16).new(@width_stride * @vertical_sample, 0)
-        @row_up = Slice(Int16).new(@width_stride * @vertical_sample, 0)
-        @first_row_upsample_dest =
-          Slice(Int16).new(@vertical_sample * @width_stride * @sample_ratio.sample, 128)
-        @upsample_dest =
-          Slice(Int16).new(@width_stride * @sample_ratio.sample * @fix_an_annoying_bug * 8, 0)
-      end
+      # Carry-over / upsampling destination planes are assigned by the
+      # decoder from its shared scratch arena (see
+      # JpegDecoder#allocate_component_planes); sizes and initialization
+      # match the per-slice allocation this replaces.
     end
   end
 end

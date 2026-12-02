@@ -1,5 +1,11 @@
 # Colorspace conversion — port of zune-jpeg color_convert.rs +
 # color_convert/scalar.rs + worker.color_convert. Output is always RGBA8.
+#
+# Hot path: row kernels operate on raw pointers (no bounds checks,
+# no per-row Slice or temp-buffer allocation). `color_convert_rows`
+# is the single entry point; it clamps the row count to the output
+# buffer so the pointer kernels never write out of bounds, and the
+# sample planes are padded to `padded_width` per row.
 
 module Images
   module JPEG
@@ -33,12 +39,14 @@ module Images
       YUV_PREC = 14
       YUV_RND = (1 << (YUV_PREC - 1)) - 1
 
-      # Convert 16 YCbCr samples into 64 RGBA bytes at `offset`;
-      # returns the offset after the written bytes.
+      # Convert `count` YCbCr samples into RGBA bytes; pointers must
+      # cover `count` samples (in) and `count * 4` bytes (out).
       @[AlwaysInline]
-      def ycbcr_to_rgba_inner_16(y : Slice(Int16), cb : Slice(Int16), cr : Slice(Int16),
-                                 output : Bytes, offset : Int32) : Int32
-        16.times do |i|
+      def ycbcr_row(y : Pointer(Int16), cb : Pointer(Int16), cr : Pointer(Int16),
+                    output : Pointer(UInt8), count : Int32) : Nil
+        out32 = output.as(Pointer(UInt32))
+        i = 0
+        while i < count
           cr_v = cr[i].to_i32 &- 128
           cb_v = cb[i].to_i32 &- 128
 
@@ -48,160 +56,144 @@ module Images
           g = (y0 + cr_v * C_G_CR_COEF_1 + cb_v * C_G_CB_COEF_2) >> YUV_PREC
           b = (y0 + cb_v * CB_CF) >> YUV_PREC
 
-          o = offset + i * 4
-          output[o] = clamp32(r)
-          output[o + 1] = clamp32(g)
-          output[o + 2] = clamp32(b)
-          output[o + 3] = 255
-        end
-        offset + 64
-      end
-
-      # Grayscale → RGBA rows, removing padding.
-      def luma_to_rgba(y : Slice(Int16), width : Int32, padded_width : Int32, output : Bytes) : Nil
-        row = 0
-        while row * padded_width < y.size
-          y_row = y[row * padded_width, padded_width]
-          out_row = output[row * width * 4, width * 4]
-          width.times do |i|
-            v = clamp16(y_row[i])
-            o = i * 4
-            out_row[o] = v
-            out_row[o + 1] = v
-            out_row[o + 2] = v
-            out_row[o + 3] = 255
-          end
-          row += 1
+          out32[i] = 0xFF000000_u32 |
+                     (clamp32(b).to_u32 << 16) |
+                     (clamp32(g).to_u32 << 8) |
+                     clamp32(r).to_u32
+          i += 1
         end
       end
 
-      # RGB (3 components, no colorspace transform) → RGBA rows.
-      def rgb_to_rgba(comps : Array(Slice(Int16)), width : Int32, padded_width : Int32,
-                      output : Bytes) : Nil
-        rows = output.size // (width * 4)
+      # Convert `rows` sample rows (starting at row 0 of each plane in
+      # `unprocessed`) into RGBA at `output[out_off, ...]`, removing the
+      # `padded_width` → `width` padding. Extra rows beyond the output
+      # buffer are dropped.
+      def color_convert_rows(unprocessed : Array(Slice(Int16)),
+                             input_colorspace : ColorSpace, output : Bytes,
+                             out_off : Int32, rows : Int32,
+                             width : Int32, padded_width : Int32) : Nil
+        return if rows <= 0
+        stride = width * 4
+        return if out_off > output.size
+        avail_rows = (output.size - out_off) // stride
+        return if avail_rows <= 0
+        rows = {rows, avail_rows}.min
+
+        case input_colorspace
+        in ColorSpace::Luma
+          luma_rows(unprocessed, output, out_off, rows, width, padded_width)
+        in ColorSpace::RGB
+          rgb_rows(unprocessed, output, out_off, rows, width, padded_width)
+        in ColorSpace::YCbCr
+          ycbcr_rows(unprocessed, output, out_off, rows, width, padded_width)
+        in ColorSpace::CMYK
+          cmyk_rows(unprocessed, output, out_off, rows, width, padded_width)
+        in ColorSpace::YCCK
+          ycck_rows(unprocessed, output, out_off, rows, width, padded_width)
+        end
+      end
+
+      # --- Per-colorspace row kernels --------------------------------
+
+      private def luma_rows(comps : Array(Slice(Int16)), output : Bytes, out_off : Int32,
+                            rows : Int32, width : Int32, padded_width : Int32) : Nil
+        yp = comps[0].to_unsafe
+        op = output.to_unsafe + out_off
+        stride = width * 4
         rows.times do |row|
-          r_row = comps[0][row * padded_width, padded_width]
-          g_row = comps[1][row * padded_width, padded_width]
-          b_row = comps[2][row * padded_width, padded_width]
-          out_row = output[row * width * 4, width * 4]
+          y_row = yp + row * padded_width
+          o_row = (op + row * stride).as(Pointer(UInt32))
+          width.times do |i|
+            v = clamp16(y_row[i]).to_u32
+            o_row[i] = 0xFF000000_u32 | (v << 16) | (v << 8) | v
+          end
+        end
+      end
+
+      private def rgb_rows(comps : Array(Slice(Int16)), output : Bytes, out_off : Int32,
+                           rows : Int32, width : Int32, padded_width : Int32) : Nil
+        rp = comps[0].to_unsafe
+        gp = comps[1].to_unsafe
+        bp = comps[2].to_unsafe
+        op = output.to_unsafe + out_off
+        stride = width * 4
+        rows.times do |row|
+          base = row * padded_width
+          r_row = rp + base
+          g_row = gp + base
+          b_row = bp + base
+          o_row = op + row * stride
           width.times do |i|
             o = i * 4
-            out_row[o] = clamp16(r_row[i])
-            out_row[o + 1] = clamp16(g_row[i])
-            out_row[o + 2] = clamp16(b_row[i])
-            out_row[o + 3] = 255
+            o_row[o] = clamp16(r_row[i])
+            o_row[o + 1] = clamp16(g_row[i])
+            o_row[o + 2] = clamp16(b_row[i])
+            o_row[o + 3] = 255
           end
+        end
+      end
+
+      private def ycbcr_rows(comps : Array(Slice(Int16)), output : Bytes, out_off : Int32,
+                             rows : Int32, width : Int32, padded_width : Int32) : Nil
+        yp = comps[0].to_unsafe
+        cbp = comps[1].to_unsafe
+        crp = comps[2].to_unsafe
+        op = output.to_unsafe + out_off
+        stride = width * 4
+        rows.times do |row|
+          base = row * padded_width
+          ycbcr_row(yp + base, cbp + base, crp + base, op + row * stride, width)
         end
       end
 
       # Adobe CMYK stores inverted values: R = C*K/255 etc.
-      def cmyk_to_rgba(comps : Array(Slice(Int16)), width : Int32, padded_width : Int32,
-                       output : Bytes) : Nil
-        rows = output.size // (width * 4)
+      private def cmyk_rows(comps : Array(Slice(Int16)), output : Bytes, out_off : Int32,
+                            rows : Int32, width : Int32, padded_width : Int32) : Nil
+        cp = comps[0].to_unsafe
+        mp = comps[1].to_unsafe
+        yp = comps[2].to_unsafe
+        kp = comps[3].to_unsafe
+        op = output.to_unsafe + out_off
+        stride = width * 4
         rows.times do |row|
-          c_row = comps[0][row * padded_width, padded_width]
-          m_row = comps[1][row * padded_width, padded_width]
-          y_row = comps[2][row * padded_width, padded_width]
-          k_row = comps[3][row * padded_width, padded_width]
-          out_row = output[row * width * 4, width * 4]
+          base = row * padded_width
+          c_row = cp + base
+          m_row = mp + base
+          y_row = yp + base
+          k_row = kp + base
+          o_row = op + row * stride
           width.times do |i|
             c = c_row[i].to_u8!
             m = m_row[i].to_u8!
             y = y_row[i].to_u8!
             k = k_row[i].to_u8!
             o = i * 4
-            out_row[o] = blinn_8x8(c, k)
-            out_row[o + 1] = blinn_8x8(m, k)
-            out_row[o + 2] = blinn_8x8(y, k)
-            out_row[o + 3] = 255
+            o_row[o] = blinn_8x8(c, k)
+            o_row[o + 1] = blinn_8x8(m, k)
+            o_row[o + 2] = blinn_8x8(y, k)
+            o_row[o + 3] = 255
           end
         end
       end
 
       # YCCK: YCbCr convert the first three, then multiply by inverted K.
-      def ycck_to_rgba(comps : Array(Slice(Int16)), width : Int32, padded_width : Int32,
-                       output : Bytes) : Nil
-        color_convert_ycbcr(comps, width, padded_width, output)
-        rows = output.size // (width * 4)
+      private def ycck_rows(comps : Array(Slice(Int16)), output : Bytes, out_off : Int32,
+                            rows : Int32, width : Int32, padded_width : Int32) : Nil
+        ycbcr_rows(comps, output, out_off, rows, width, padded_width)
+        kp = comps[3].to_unsafe
+        op = output.to_unsafe + out_off
+        stride = width * 4
         rows.times do |row|
-          k_row = comps[3][row * padded_width, padded_width]
-          out_row = output[row * width * 4, width * 4]
+          base = row * padded_width
+          k_row = kp + base
+          o_row = op + row * stride
           width.times do |i|
             k = k_row[i].to_u8!
             o = i * 4
-            out_row[o] = blinn_8x8((255 - out_row[o]).to_u8!, k)
-            out_row[o + 1] = blinn_8x8((255 - out_row[o + 1]).to_u8!, k)
-            out_row[o + 2] = blinn_8x8((255 - out_row[o + 2]).to_u8!, k)
+            o_row[o] = blinn_8x8((255 - o_row[o]).to_u8!, k)
+            o_row[o + 1] = blinn_8x8((255 - o_row[o + 1]).to_u8!, k)
+            o_row[o + 2] = blinn_8x8((255 - o_row[o + 2]).to_u8!, k)
           end
-        end
-      end
-
-      # Color convert one output row-set from three interleaved sample
-      # planes (the hot path for YCbCr images).
-      def color_convert_ycbcr(comps : Array(Slice(Int16)), width : Int32,
-                              padded_width : Int32, output : Bytes) : Nil
-        stride = width * 4
-        temp = Bytes.new(64)
-        row = 0
-        while row * padded_width < comps[0].size && (row + 1) * stride <= output.size
-          y_width = comps[0][row * padded_width, padded_width]
-          cb_width = comps[1][row * padded_width, padded_width]
-          cr_width = comps[2][row * padded_width, padded_width]
-          out_row = output[row * stride, stride]
-
-          if width < 16
-            # Copy into 16-wide staging buffers, convert, then flush
-            # the truncated result.
-            y_out = Slice(Int16).new(16, 0)
-            cb_out = Slice(Int16).new(16, 0)
-            cr_out = Slice(Int16).new(16, 0)
-            y_width.copy_to(y_out)
-            cb_width.copy_to(cb_out)
-            cr_width.copy_to(cr_out)
-            ycbcr_to_rgba_inner_16(y_out, cb_out, cr_out, temp, 0)
-            out_row[0, width * 4].copy_from(temp[0, width * 4])
-            row += 1
-            next
-          end
-
-          # Convert 16-pixel chunks.
-          pos = 0
-          out_pos = 0
-          while pos + 16 <= width
-            out_pos = ycbcr_to_rgba_inner_16(
-              y_width[pos, 16], cb_width[pos, 16], cr_width[pos, 16],
-              out_row, out_pos)
-            pos += 16
-          end
-
-          # Trailing pixels < 16: re-convert the last 16 pixels and
-          # overwrite (some values get converted twice, by design).
-          if pos < width
-            tail = width - 16
-            temp_pos = ycbcr_to_rgba_inner_16(
-              y_width[tail, 16], cb_width[tail, 16], cr_width[tail, 16],
-              temp, 0)
-            temp_pos # ignore, temp fully written
-            out_row[tail * 4, (width - tail) * 4].copy_from(temp[0, (width - tail) * 4])
-          end
-          row += 1
-        end
-      end
-
-      # Dispatch: unprocessed sample planes → RGBA output.
-      def color_convert(unprocessed : Array(Slice(Int16)), input_colorspace : ColorSpace,
-                        output : Bytes, width : Int32, padded_width : Int32) : Nil
-        case input_colorspace
-        in ColorSpace::Luma
-          luma_to_rgba(unprocessed[0], width, padded_width, output)
-        in ColorSpace::RGB
-          rgb_to_rgba(unprocessed, width, padded_width, output)
-        in ColorSpace::YCbCr
-          color_convert_ycbcr(unprocessed, width, padded_width, output)
-        in ColorSpace::CMYK
-          cmyk_to_rgba(unprocessed, width, padded_width, output)
-        in ColorSpace::YCCK
-          ycck_to_rgba(unprocessed, width, padded_width, output)
         end
       end
     end

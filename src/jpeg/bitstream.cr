@@ -192,12 +192,16 @@ module Images
         end
 
         # Decode one 8x8 block (baseline). `block` must be zeroed by caller.
+        # Returns true if any AC coefficient was written (the dequantized
+        # value may still be zero — conservative is fine for the IDCT
+        # shortcut, which only needs "definitely no AC").
         def decode_mcu_block(reader : Reader, dc_table : HuffmanTable,
                               ac_table : HuffmanTable, qt_table : Slice(Int32),
-                              block : Slice(Int32), component : Components) : Nil
-          ac_lookup = ac_table.ac_lookup.not_nil!
+                              block : Slice(Int32), component : Components) : Bool
+          ac_lookup = ac_table.ac_lookup
 
           pos = 1
+          has_ac = false
 
           decode_dc(reader, dc_table, component)
           block.unsafe_put(0, component.dc_pred &* qt_table.unsafe_fetch(0))
@@ -216,6 +220,7 @@ module Images
               block.unsafe_put(t_pos, (fast_ac >> 8).to_i32 &* qt_table.unsafe_fetch(t_pos)) # value
               drop_bits((fast_ac & 15).to_i32)
               pos += 1
+              has_ac = true
             else
               symbol = decode_huff(symbol, ac_table)
 
@@ -230,15 +235,17 @@ module Images
 
                 block.unsafe_put(t_pos, symbol &* qt_table.unsafe_fetch(t_pos))
                 pos += 1
+                has_ac = true
               elsif r != 15
                 # EOB — end of block.
-                return
+                return has_ac
               else
                 # ZRL — skip 16 zero coefficients.
                 pos += 16
               end
             end
           end
+          has_ac
         end
 
         # --- Progressive passes ----------------------------------------
@@ -259,7 +266,7 @@ module Images
         def decode_mcu_ac_first(reader : Reader, ac_table : HuffmanTable,
                                 block : Slice(Int16)) : Nil
           shift = @successive_low
-          fast_ac = ac_table.ac_lookup.not_nil!
+          fast_ac = ac_table.ac_lookup
           k = @spec_start.to_i32
 
           loop do

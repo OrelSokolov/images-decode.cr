@@ -240,8 +240,116 @@ module Images
           else
             raise DecodeError.new("Unknown down-sampling method (#{hs},#{vs}), cannot continue")
           end
-          comp.setup_upsample_scanline
         end
+      end
+
+      # Shared scratch arena: one GC allocation backing every per-component
+      # plane of a decode — raw_coeff, upsample destinations, carry-over
+      # rows and the upsampler scratch. Slices are views into the arena;
+      # the zero-initialization matches the per-slice `Slice.new(n, 0)`
+      # this replaces, and the first-row carry regions are re-filled
+      # with 128 (their old per-slice initializer).
+      @scratch_arena : Slice(Int16) = Slice(Int16).new(0)
+      @scratch_used : Int32 = 0
+
+      # Process-wide pool of the last-used plane arena: decoding many
+      # images in sequence reuses one allocation instead of feeding
+      # garbage to the GC on every decode. The arena is zeroed on
+      # take-out, matching the fresh-allocation semantics exactly.
+      @@plane_pool_lock = Mutex.new
+      @@plane_pool : Slice(Int16) = Slice(Int16).new(0)
+
+      private def take_pooled_plane_arena(total : Int32) : Slice(Int16)
+        arena = @@plane_pool_lock.synchronize do
+          taken = @@plane_pool
+          @@plane_pool = Slice(Int16).new(0)
+          taken
+        end
+        if arena.size >= total
+          arena.fill(0)
+          return arena
+        end
+        Slice(Int16).new(total, 0)
+      end
+
+      # Same pooling for the progressive whole-image coefficient store.
+      @@block_pool : Slice(Int16) = Slice(Int16).new(0)
+      @block_store : Slice(Int16) = Slice(Int16).new(0)
+
+      def take_pooled_block_store(total : Int32) : Slice(Int16)
+        store = @@plane_pool_lock.synchronize do
+          taken = @@block_pool
+          @@block_pool = Slice(Int16).new(0)
+          taken
+        end
+        if store.size >= total
+          store.fill(0)
+          return store
+        end
+        Slice(Int16).new(total, 0)
+      end
+
+      private def release_plane_arena : Nil
+        @@plane_pool_lock.synchronize do
+          if @scratch_arena.size > @@plane_pool.size
+            @@plane_pool = @scratch_arena
+          end
+          if @block_store.size > @@block_pool.size
+            @@block_pool = @block_store
+          end
+        end
+      end
+
+      private def scratch_take(len : Int32) : Slice(Int16)
+        view = Slice.new(@scratch_arena.to_unsafe + @scratch_used, len)
+        @scratch_used += len
+        view
+      end
+
+      # Allocate the arena and hand out the component planes. Must run
+      # after all sampling parameters (ratios, strides) are final.
+      # Returns the upsampler scratch slice.
+      def allocate_component_planes : Slice(Int16)
+        interleaved = @is_interleaved
+        total = 0
+        @components.each do |comp|
+          total += comp.width_stride * comp.vertical_sample * 8 # raw_coeff
+          if interleaved
+            if comp.sample_ratio == SampleRatios::V || comp.sample_ratio == SampleRatios::HV
+              total += comp.width_stride * comp.vertical_sample # row
+              total += comp.width_stride * comp.vertical_sample # row_up
+            end
+            total += comp.vertical_sample * comp.width_stride * comp.sample_ratio.sample # first_row
+            if comp.sample_ratio != SampleRatios::None
+              total += comp.width_stride * comp.sample_ratio.sample * comp.fix_an_annoying_bug * 8 # upsample_dest
+            end
+          end
+        end
+        total += @components[0].width_stride if interleaved # upsampler scratch
+
+        @scratch_arena = take_pooled_plane_arena(total)
+        @scratch_used = 0
+
+        @components.each do |comp|
+          comp.needed = true
+          comp.raw_coeff = scratch_take(comp.width_stride * comp.vertical_sample * 8)
+          if interleaved
+            if comp.sample_ratio == SampleRatios::V || comp.sample_ratio == SampleRatios::HV
+              comp.row = scratch_take(comp.width_stride * comp.vertical_sample)
+              comp.row_up = scratch_take(comp.width_stride * comp.vertical_sample)
+            end
+            first = scratch_take(comp.vertical_sample * comp.width_stride * comp.sample_ratio.sample)
+            first.fill(128)
+            comp.first_row_upsample_dest = first
+            if comp.sample_ratio != SampleRatios::None
+              comp.upsample_dest =
+                scratch_take(comp.width_stride * comp.sample_ratio.sample * comp.fix_an_annoying_bug * 8)
+            end
+          end
+        end
+
+        return scratch_take(0) unless interleaved
+        scratch_take(@components[0].width_stride)
       end
 
       # Grayscale images with down-sampled components: the subsampling

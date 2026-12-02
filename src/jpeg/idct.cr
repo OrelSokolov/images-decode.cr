@@ -10,15 +10,24 @@ module Images
 
       # Dequantize+IDCT one 8x8 block: `in_vector` (64 i32 coefficients,
       # already dequantized) → 8 rows of 8 i16 pixels written into
-      # `out_vector` at `stride` intervals.
-      def idct_int(in_vector : Slice(Int32), out_vector : Slice(Int16), stride : Int32) : Nil
+      # `out_vector` at `stride` intervals. `has_ac` tells whether any
+      # AC coefficient is non-zero (callers know from decoding); when
+      # false the block is a constant DC-only block.
+      def idct_int(in_vector : Slice(Int32), out_vector : Pointer(Int16),
+                   stride : Int32, has_ac : Bool) : Nil
         pos = 0
 
-        # Accelerate the common all-zero-AC case.
-        if (1...64).all? { |i| in_vector.unsafe_fetch(i) == 0 }
+        # Accelerate the common all-zero-AC case: a constant block,
+        # written as paired Int32 stores (4 per row instead of 8 i16).
+        unless has_ac
           coeff = ((in_vector.unsafe_fetch(0) >> 3) + 128).clamp(0, 255).to_i16
+          pair = (coeff.to_i32 << 16) | (coeff.to_i32 & 0xFFFF)
           8.times do
-            8.times { |j| out_vector.unsafe_put(pos + j, coeff) }
+            row = (out_vector + pos).as(Pointer(Int32))
+            row[0] = pair
+            row[1] = pair
+            row[2] = pair
+            row[3] = pair
             pos += stride
           end
           return
@@ -137,14 +146,14 @@ module Images
           t0 = t0 &+ p1 &+ p3
 
           out_pos = pos
-          out_vector.unsafe_put(out_pos + 0, clamp((x0 &+ t3) >> 17))
-          out_vector.unsafe_put(out_pos + 1, clamp((x1 &+ t2) >> 17))
-          out_vector.unsafe_put(out_pos + 2, clamp((x2 &+ t1) >> 17))
-          out_vector.unsafe_put(out_pos + 3, clamp((x3 &+ t0) >> 17))
-          out_vector.unsafe_put(out_pos + 4, clamp((x3 &- t0) >> 17))
-          out_vector.unsafe_put(out_pos + 5, clamp((x2 &- t1) >> 17))
-          out_vector.unsafe_put(out_pos + 6, clamp((x1 &- t2) >> 17))
-          out_vector.unsafe_put(out_pos + 7, clamp((x0 &- t3) >> 17))
+          out_vector[out_pos + 0] = clamp((x0 &+ t3) >> 17)
+          out_vector[out_pos + 1] = clamp((x1 &+ t2) >> 17)
+          out_vector[out_pos + 2] = clamp((x2 &+ t1) >> 17)
+          out_vector[out_pos + 3] = clamp((x3 &+ t0) >> 17)
+          out_vector[out_pos + 4] = clamp((x3 &- t0) >> 17)
+          out_vector[out_pos + 5] = clamp((x2 &- t1) >> 17)
+          out_vector[out_pos + 6] = clamp((x1 &- t2) >> 17)
+          out_vector[out_pos + 7] = clamp((x0 &- t3) >> 17)
 
           i += 8
           pos += stride

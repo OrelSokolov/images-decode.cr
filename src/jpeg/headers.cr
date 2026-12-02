@@ -38,15 +38,13 @@ module Images
           end
           dht_length -= symbols_sum
 
-          symbols = Array(UInt8).new(256, 0)
-          decoder.stream.read_bytes(symbols_sum).each_with_index do |b, i|
-            symbols[i] = b
-          end
+          # View into the input buffer; the constructor copies it out.
+          symbols = decoder.stream.read_bytes(symbols_sum)
 
           if dc_or_ac == 0
-            decoder.dc_huffman_tables[index] = HuffmanTable.new(num_symbols, symbols, true)
+            decoder.dc_huffman_tables[index] = JPEG.cached_huffman_table(num_symbols, symbols, true)
           else
-            decoder.ac_huffman_tables[index] = HuffmanTable.new(num_symbols, symbols, false)
+            decoder.ac_huffman_tables[index] = JPEG.cached_huffman_table(num_symbols, symbols, false)
           end
         end
 

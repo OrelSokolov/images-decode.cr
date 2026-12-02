@@ -1,31 +1,41 @@
 # Bi-linear ("triangle filter") upsampling — port of zune-jpeg
 # upsampler.rs + upsampler/scalar.rs + worker.upsample (libjpeg-turbo
 # fancy upsampling): each output pixel is (3*A+B)/4.
+#
+# Hot kernels operate on raw pointers (no bounds checks, no
+# intermediate Slice allocation).
 
 module Images
   module JPEG
     module Upsampler
       extend self
 
+      # Shared empty slice: passed where a kernel ignores the argument.
+      private EMPTY = Slice(Int16).new(0)
+
       # Horizontal: output length is 2× input length.
       def upsample_horizontal(input : Slice(Int16), output : Slice(Int16)) : Nil
-        output[0] = input[0]
-        output[1] = (input[0] &* 3 &+ input[1] &+ 2) >> 2
+        inp = input.to_unsafe
+        out = output.to_unsafe
+        n = input.size
+
+        out[0] = inp[0]
+        out[1] = (inp[0] &* 3 &+ inp[1] &+ 2) >> 2
 
         i = 1
         out_i = 2
-        while i < input.size - 1
-          sample = input[i] &* 3 &+ 2
-          output[out_i] = (sample &+ input[i - 1]) >> 2
-          output[out_i + 1] = (sample &+ input[i + 1]) >> 2
+        while i < n - 1
+          sample = inp[i] &* 3 &+ 2
+          out[out_i] = (sample &+ inp[i - 1]) >> 2
+          out[out_i + 1] = (sample &+ inp[i + 1]) >> 2
           i += 1
           out_i += 2
         end
 
-        i_last = input[input.size - 2]
-        i_last1 = input[input.size - 1]
-        output[output.size - 2] = (i_last &* 3 &+ i_last1 &+ 2) >> 2
-        output[output.size - 1] = i_last1
+        i_last = inp[n - 2]
+        i_last1 = inp[n - 1]
+        out[output.size - 2] = (i_last &* 3 &+ i_last1 &+ 2) >> 2
+        out[output.size - 1] = i_last1
       end
 
       # Vertical: for both output rows the input row carries weight 3;
@@ -33,13 +43,18 @@ module Images
       # bottom one) carries weight 1.
       def upsample_vertical(input : Slice(Int16), in_near : Slice(Int16),
                              in_far : Slice(Int16), output : Slice(Int16)) : Nil
+        inp = input.to_unsafe
+        near = in_near.to_unsafe
+        far = in_far.to_unsafe
+        out = output.to_unsafe
         middle = output.size // 2
-        out_top = output[0, middle]
-        out_bottom = output[middle, middle]
 
-        middle.times do |i|
-          out_top[i] = ((input[i] &* 3 &+ 2) &+ in_near[i]) >> 2
-          out_bottom[i] = ((input[i] &* 3 &+ 2) &+ in_far[i]) >> 2
+        i = 0
+        while i < middle
+          sample = (inp[i] &* 3 &+ 2)
+          out[i] = (sample &+ near[i]) >> 2
+          out[middle + i] = (sample &+ far[i]) >> 2
+          i += 1
         end
       end
 
@@ -87,8 +102,8 @@ module Images
           pos = 0
           while pos < stop_offset
             curr_row = component.raw_coeff[pos * component.width_stride, component.width_stride]
-            row_up = Slice(Int16).new(0)
-            row_down = Slice(Int16).new(0)
+            row_up = EMPTY
+            row_down = EMPTY
 
             # Order of branches matters.
             if i == 0 && pos == 0
@@ -139,8 +154,7 @@ module Images
           pos = 0
           while pos * row_stride < raw_coeff.size
             run_upsampler(component, raw_coeff[pos * row_stride, row_stride],
-                          Slice(Int16).new(0), Slice(Int16).new(0),
-                          Slice(Int16).new(0),
+                          EMPTY, EMPTY, EMPTY,
                           dest_coeff[pos * row_stride * 2, row_stride * 2])
             pos += 1
           end

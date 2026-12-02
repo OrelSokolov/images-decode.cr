@@ -33,10 +33,17 @@ module Images
           raise DecodeError.new("Expected #{@input_colorspace.num_components} number of components but found #{@components.size}")
         end
 
-        @input_colorspace.num_components.times do |i|
-          comp = @components[i]
-          len = mcu_width64 * comp.vertical_sample * comp.horizontal_sample * mcu_height
-          block[i] = Slice(Int16).new(len, 0)
+        # One zeroed allocation backs every component's coefficient
+        # store (slices are views into it); pooled across decodes.
+        lens = @components.first(@input_colorspace.num_components).map do |comp|
+          mcu_width64 * comp.vertical_sample * comp.horizontal_sample * mcu_height
+        end
+        block_store = take_pooled_block_store(lens.sum)
+        @block_store = block_store
+        block_offset = 0
+        lens.each_with_index do |len, i|
+          block[i] = block_store[block_offset, len]
+          block_offset += len
         end
 
         stream = BitStream.new(@succ_high, @succ_low, @spec_start, @spec_end)
@@ -82,6 +89,7 @@ module Images
         end
 
         finish_progressive_decoding(block, pixels)
+        release_plane_arena
       end
 
       def parse_entropy_coded_data(stream : BitStream, block : Array(Slice(Int16))) : Nil
@@ -212,18 +220,14 @@ module Images
       def finish_progressive_decoding(block : Array(Slice(Int16)), pixels : Bytes) : Nil
         mcu_height = @is_interleaved ? @mcu_y : (height + 7) // 8
 
-        upsampler_scratch_size = @is_interleaved ? @components[0].width_stride : 0
         padded_width = JPEG.calculate_padded_width(width, @sub_sample_ratio)
 
-        upsampler_scratch_space = Slice(Int16).new(upsampler_scratch_size, 0)
+        # One scratch arena backs every component plane for this decode.
+        upsampler_scratch_space = allocate_component_planes
         tmp = Slice(Int32).new(64, 0)
 
-        @components.each do |comp|
-          comp.needed = true
-          comp.raw_coeff = Slice(Int16).new(comp.width_stride * comp.vertical_sample * 8)
-        end
-
         @pixels_written = 0
+        setup_post_process_state
 
         mcu_height.times do |i|
           @components.each_with_index do |component, position|
@@ -245,14 +249,24 @@ module Images
                 width_stride = k * 8 * component.width_stride
                 blk_start = j * 64 + width_stride
 
-                # Dequantize.
-                64.times do |x|
-                  tmp[x] = slice[blk_start + x] &* qt_table[x]
+                # Dequantize; track whether any AC survives (non-zero
+                # after quantization) for the IDCT shortcut.
+                src = slice.to_unsafe + blk_start
+                qt = qt_table.to_unsafe
+                dst = tmp.to_unsafe
+                has_ac = false
+                x = 1
+                dst[0] = src[0] &* qt[0]
+                while x < 64
+                  v = src[x] &* qt[x]
+                  dst[x] = v
+                  has_ac = true if v != 0
+                  x += 1
                 end
 
-                sl = component.raw_coeff[component.idct_pos..]
+                IDCT.idct_int(tmp, component.raw_coeff.to_unsafe + component.idct_pos,
+                  component.width_stride, has_ac)
                 component.idct_pos += 8
-                IDCT.idct_int(tmp, sl, component.width_stride)
               end
               # After every write of 8, skip 7: IDCT writes stride-wise.
               component.idct_pos += 7 * component.width_stride
