@@ -120,3 +120,25 @@ describe "Images.decode scaled" do
     f.rgba[j + 3].should eq(255)
   end
 end
+
+describe "Images.decode_at_least" do
+  it "picks the largest step that still covers the box" do
+    # 97×61, box 40×40: 1/2 → 49×31 (31 < 40) ✗, full → 97×61 ✓
+    f = Images.decode_at_least(read("baseline_420.jpg"), 40, 40).not_nil!
+    f.width.should eq(97)
+    f.height.should eq(61)
+  end
+
+  it "scales down as far as the box stays covered" do
+    # 97×61, box 8×8: 1/8 → 13×8 ✓ (both ≥ 8)
+    f = Images.decode_at_least(read("baseline_420.jpg"), 8, 8).not_nil!
+    f.width.should eq(13)
+    f.height.should eq(8)
+  end
+
+  it "falls to the full frame when the source is smaller than the box" do
+    f = Images.decode_at_least(read("odd_7x5.jpg"), 100, 100).not_nil!
+    f.width.should eq(7)
+    f.height.should eq(5)
+  end
+end

@@ -49,11 +49,15 @@ frame.width   # Int32
 frame.height  # Int32
 frame.rgba    # Bytes, width * height * 4
 
+# Scaled decode (output FITS the box — thumbnails):
+thumb = Images.decode(bytes, max_w, max_h)
+
+# Scaled decode bounded below (output COVERS the box — display
+# textures that must not upscale):
+frame = Images.decode_at_least(bytes, box_w, box_h)
+
 # Header-only probe:
 size = Images.probe(bytes)   # => Images::Size(width, height, format)
-
-# Format sniffing (pure magic bytes):
-Images.sniff(bytes)          # => :jpeg, :png, :gif, :bmp, :webp...
 ```
 
 `Images.decode` returns `nil` for undecodable input — never raises for

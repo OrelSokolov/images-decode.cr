@@ -34,6 +34,18 @@ module Images
     end
   end
 
+  # Scaled decode bounded below — the frame covers min_w×min_h (a
+  # display box); see Images::JPEG.decode_at_least.
+  def self.decode_at_least(bytes : Bytes, min_w : Int32,
+                           min_h : Int32) : Frame?
+    case sniff(bytes)
+    when :jpeg
+      Images::JPEG.decode_at_least(bytes, min_w, min_h)
+    else
+      nil
+    end
+  end
+
   # Pixel dimensions without full decode; nil = unknown.
   def self.probe(bytes : Bytes) : Size?
     case sniff(bytes)

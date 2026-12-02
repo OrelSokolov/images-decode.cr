@@ -27,6 +27,30 @@ module Images
       nil
     end
 
+    # Scaled decode bounded BELOW: the largest 1/2..1/8 step whose
+    # output still COVERS min_w×min_h (a display box — the caller
+    # shows the frame at at least that size and must not upscale a
+    # texture). Falls to the full frame when even the full size is
+    # smaller than the box. Box-averaged like #decode.
+    def self.decode_at_least(bytes : Bytes, min_w : Int32,
+                             min_h : Int32) : Frame?
+      decoder = JpegDecoder.new(bytes)
+      decoder.decode_headers
+
+      scale = 8
+      while scale > 1 &&
+            ((decoder.width + scale - 1) // scale < min_w ||
+             (decoder.height + scale - 1) // scale < min_h)
+        scale //= 2
+      end
+
+      decoder.scale = scale
+      rgba = decoder.decode
+      Frame.new(width: decoder.width_out, height: decoder.height_out, rgba: rgba)
+    rescue ex : DecodeError
+      nil
+    end
+
     # Header-only size probe; nil = unknown.
     def self.probe(bytes : Bytes) : Size?
       decoder = JpegDecoder.new(bytes)
