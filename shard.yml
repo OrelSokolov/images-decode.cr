@@ -1,0 +1,13 @@
+name: images-cr
+version: 0.1.0
+crystal: ">= 1.10.0"
+
+description: |
+  Pure Crystal image decoding library. JPEG port of zune-jpeg
+  (Rust, MIT/Apache-2.0/Zlib) with fast scalar IDCT, fancy upsampling
+  and scaled decode for thumbnails.
+
+authors:
+  - Orel Sokolov
+
+license: MIT

@@ -1,0 +1,289 @@
+# Baseline (sequential) MCU decoding — port of zune-jpeg mcu.rs.
+
+module Images
+  module JPEG
+    class JpegDecoder
+      # Check for existence of DC and AC Huffman tables (outside hot path).
+      def check_tables : Nil
+        @components.each do |component|
+          if component.dc_huff_table >= MAX_COMPONENTS ||
+             @dc_huffman_tables[component.dc_huff_table].nil?
+            raise DecodeError.new("No DC table for component #{component.component_id}")
+          end
+          if component.ac_huff_table >= MAX_COMPONENTS ||
+             @ac_huffman_tables[component.ac_huff_table].nil?
+            raise DecodeError.new("No AC table for component #{component.component_id}")
+          end
+        end
+      end
+
+      # Decode MCUs and carry out post processing — the main hot path.
+      def decode_mcu_ycbcr_baseline(pixels : Bytes) : Nil
+        JPEG.setup_component_params(self)
+        check_tables
+
+        if @is_interleaved
+          set_upsampling
+          mcu_width = @mcu_x
+          mcu_height = @mcu_y
+        else
+          # Non-interleaved ((1,1) subsampling): MCU counts are the
+          # dimensions (+7 for padding) divided by 8.
+          mcu_width = (width + 7) // 8
+          mcu_height = (height + 7) // 8
+        end
+
+        if @input_colorspace.num_components > @components.size
+          raise DecodeError.new("Expected #{@input_colorspace.num_components} number of components but found #{@components.size}")
+        end
+
+        if @input_colorspace == ColorSpace::Luma && @is_interleaved
+          # Grayscale image with a down-sampled component: reset.
+          reset_params
+          mcu_width = (width + 7) // 8
+          mcu_height = (height + 7) // 8
+        end
+
+        padded_width = JPEG.calculate_padded_width(width, @sub_sample_ratio)
+
+        stream = BitStream.new
+        tmp = Slice(Int32).new(64, 0)
+
+        # Allocate a whole MCU width per component (raw_coeff holds one
+        # MCU row of IDCT output pixels).
+        @components.each do |comp|
+          comp.needed = true
+          comp.raw_coeff = Slice(Int16).new(comp.width_stride * comp.vertical_sample * 8)
+        end
+
+        @pixels_written = 0
+
+        upsampler_scratch_size = @is_interleaved ? @components[0].width_stride : 0
+        upsampler_scratch_space = Slice(Int16).new(upsampler_scratch_size, 0)
+
+        mcu_height.times do |i|
+          # Overreads beyond a threshold mean a truncated image;
+          # best-effort returns what was decoded.
+          break if stream.overread_by > 37
+
+          decode_mcu_width(mcu_width, tmp, stream)
+          post_process(pixels, i, mcu_height, width, padded_width, upsampler_scratch_space)
+        end
+      end
+
+      def decode_mcu_width(mcu_width : Int32, tmp : Slice(Int32), stream : BitStream) : Nil
+        mcu_width.times do |j|
+          @components.each do |component|
+            dc_table = @dc_huffman_tables[component.dc_huff_table % MAX_COMPONENTS].not_nil!
+            ac_table = @ac_huffman_tables[component.ac_huff_table % MAX_COMPONENTS].not_nil!
+            qt_table = component.quantization_table
+
+            component.vertical_sample.times do |v_samp|
+              component.horizontal_sample.times do |h_samp|
+                # decode_mcu_block expects a zeroed block.
+                tmp.fill(0)
+
+                stream.decode_mcu_block(@stream, dc_table, ac_table, qt_table, tmp, component)
+
+                if component.needed
+                  c2 = v_samp * 8
+                  c3 = ((j * component.horizontal_sample) + h_samp) * 8
+                  idct_position = component.width_stride * c2 + c3
+
+                  IDCT.idct_int(tmp, component.raw_coeff[idct_position..], component.width_stride)
+                end
+              end
+            end
+          end
+          @todo = {@todo - 1, 0}.max
+          # Handle stream markers. The spec forbids markers inside
+          # entropy-coded data except RST, but libjpeg-turbo tolerates
+          # them — so do we (best effort).
+          if marker = stream.marker
+            if marker == Marker::EOI
+              # Acknowledge and ignore EOI.
+              stream.marker = nil
+            elsif marker.rst?
+              handle_rst(stream) if @todo == 0
+            else
+              parse_marker_inner(marker)
+            end
+          end
+        end
+      end
+
+      # Handle RST markers; no-op if not using restarts.
+      def handle_rst(stream : BitStream) : Nil
+        @todo = @restart_interval
+
+        if marker = stream.marker
+          if marker.rst?
+            # Reset stream and DC predictions for all components.
+            stream.reset
+            @components.each { |c| c.dc_pred = 0 }
+          elsif marker == Marker::EOI
+            # silent pass
+          else
+            raise DecodeError.new("Marker 0xFF#{marker.value.to_s(16)} found in bitstream, possibly corrupt jpeg")
+          end
+        end
+      end
+
+      # Upsample the just-decoded MCU row and color-convert rows into
+      # the output buffer.
+      def post_process(pixels : Bytes, i : Int32, mcu_height : Int32, width : Int32,
+                       padded_width : Int32, upsampler_scratch_space : Slice(Int16)) : Nil
+        px = @pixels_written
+
+        is_vertically_sampled = @components.any? { |c|
+          c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V
+        }
+
+        comp_len = @components.size
+
+        if @is_interleaved
+          @components.each do |comp|
+            Upsampler.upsample(comp, mcu_height, i, upsampler_scratch_space, is_vertically_sampled)
+          end
+
+          if is_vertically_sampled
+            if i > 0
+              # Write the carried-over last row of the previous MCU.
+              samples = @components.map(&.first_row_upsample_dest)
+              px = run_color_conv(px, pixels, @coeff * @v_max, samples,
+                comp_len, width, padded_width)
+            end
+
+            # Save the last row for the next upsampling round.
+            @components.each do |component|
+              if component.sample_ratio != SampleRatios::H
+                size = component.vertical_sample * component.width_stride * component.sample_ratio.sample
+                last_bytes = component.raw_coeff[component.raw_coeff.size - size, size]
+                component.first_row_upsample_dest.copy_from(last_bytes)
+              end
+            end
+          end
+
+          samples = @components.map { |c|
+            c.sample_ratio == SampleRatios::None ? c.raw_coeff : c.upsample_dest
+          }
+
+          # Until the last MCU, the final stride is not upsampled yet
+          # (no row below), so it is processed one iteration later.
+          is_last_considered = is_vertically_sampled && (i != mcu_height - 1)
+          num_iters = (8 - (is_last_considered ? 1 : 0)) * @coeff * @v_max
+
+          px = run_color_conv(px, pixels, num_iters, samples, comp_len, width, padded_width)
+        else
+          samples = @components.map(&.raw_coeff)
+          px = run_color_conv(px, pixels, 8 * @coeff, samples, comp_len, width, padded_width)
+        end
+
+        @pixels_written = px
+      end
+
+      # Convert `num_iters` rows of sample planes into RGBA output rows
+      # starting at byte offset `px`; returns the new offset.
+      private def run_color_conv(px : Int32, pixels : Bytes, num_iters : Int32,
+                                 samples : Array(Slice(Int16)), comp_len : Int32,
+                                 width : Int32, padded_width : Int32) : Int32
+        return scaled_color_conv(px, pixels, num_iters, samples, comp_len,
+          width, padded_width) if @scale > 1
+
+        out_comp = 4
+        avail = (pixels.size - px) // (width * out_comp)
+        avail = 0 if avail < 0
+        sample_rows = samples[0].size // padded_width
+        iters = {num_iters, avail, sample_rows}.min
+        iters = 0 if iters < 0
+
+        raw_samples = Array.new(comp_len) { Slice(Int16).new(0) }
+
+        pos = 0
+        while pos < iters
+          out_row = pixels[px, width * out_comp]
+          comp_len.times do |j|
+            raw_samples[j] = samples[j][pos * padded_width, padded_width]
+          end
+          ColorConvert.color_convert(raw_samples, @input_colorspace, out_row,
+            width, padded_width)
+          px += width * out_comp
+          pos += 1
+        end
+        px
+      end
+
+      # Scaled decode: box-average s×s sample groups in component space
+      # (before color conversion), emitting one output row per s input
+      # rows. Rows arrive in order across calls, so accumulation state
+      # lives on the decoder.
+      @scale_sum : Array(Slice(Int32)) = Array(Slice(Int32)).new(0)
+      @scale_avg : Array(Slice(Int16)) = Array(Slice(Int16)).new(0)
+      @scale_count : Int32 = 0
+
+      private def scaled_color_conv(px : Int32, pixels : Bytes, num_iters : Int32,
+                                    samples : Array(Slice(Int16)), comp_len : Int32,
+                                    width : Int32, padded_width : Int32) : Int32
+        s = @scale
+        width_out = (width + s - 1) // s
+        # padded_width is a multiple of 8 (or 16), hence divisible by s.
+        padded_out = padded_width // s
+        out_comp = 4
+
+        # (Re)size accumulation state if this is the first call.
+        if @scale_sum.size != comp_len || @scale_sum[0].size != padded_width
+          @scale_sum = Array.new(comp_len) { Slice(Int32).new(padded_width, 0) }
+          @scale_avg = Array.new(comp_len) { Slice(Int16).new(padded_out, 0) }
+          @scale_count = 0
+        end
+
+        raw_samples = Array.new(comp_len) { Slice(Int16).new(0) }
+        div = s * s
+
+        pos = 0
+        while pos < num_iters
+          # Stop when the output buffer is full.
+          break if px + width_out * out_comp > pixels.size
+
+          # Accumulate one input row.
+          comp_len.times do |j|
+            row = samples[j][pos * padded_width, padded_width]
+            sum_row = @scale_sum[j]
+            padded_width.times do |i|
+              sum_row.unsafe_put(i, sum_row.unsafe_fetch(i) + row.unsafe_fetch(i))
+            end
+          end
+          @scale_count += 1
+          pos += 1
+
+          next unless @scale_count == s
+
+          # Emit one averaged output row.
+          comp_len.times do |j|
+            sum_row = @scale_sum[j]
+            out_row = @scale_avg[j]
+            padded_out.times do |i|
+              acc = 0
+              base = i * s
+              s.times do |c|
+                acc += sum_row.unsafe_fetch(base + c)
+              end
+              out_row.unsafe_put(i, ((acc + div // 2) // div).to_i16!)
+            end
+          end
+          comp_len.times { |j| @scale_sum[j].fill(0) }
+          @scale_count = 0
+
+          comp_len.times do |j|
+            raw_samples[j] = @scale_avg[j]
+          end
+          out_buf = pixels[px, width_out * out_comp]
+          ColorConvert.color_convert(raw_samples, @input_colorspace, out_buf,
+            width_out, padded_out)
+          px += width_out * out_comp
+        end
+        px
+      end
+    end
+  end
+end

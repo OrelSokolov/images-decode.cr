@@ -1,0 +1,6 @@
+/reference/zune-jpeg/
+/test_data/*.zune
+/test_data/*.ref
+/lib/
+/shards.lock
+/.shards/

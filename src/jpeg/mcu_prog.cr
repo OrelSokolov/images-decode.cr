@@ -1,0 +1,294 @@
+# Progressive decoding — port of zune-jpeg mcu_prog.rs.
+
+module Images
+  module JPEG
+    class JpegDecoder
+      # Decode a progressive image; stops on hard errors, returns
+      # best-effort output for truncated scans.
+      def decode_mcu_ycbcr_progressive(pixels : Bytes) : Nil
+        JPEG.setup_component_params(self)
+
+        # Coefficient storage per component (whole image).
+        block = Array(Slice(Int16)).new(MAX_COMPONENTS) { Slice(Int16).new(0) }
+
+        seen_scans = 1
+
+        if @input_colorspace == ColorSpace::Luma && @is_interleaved
+          reset_params
+        end
+
+        set_upsampling if @is_interleaved
+
+        if @is_interleaved
+          mcu_width = @mcu_x
+          mcu_height = @mcu_y
+        else
+          mcu_width = (width + 7) // 8
+          mcu_height = (height + 7) // 8
+        end
+
+        mcu_width64 = mcu_width * 64
+
+        if @input_colorspace.num_components > @components.size
+          raise DecodeError.new("Expected #{@input_colorspace.num_components} number of components but found #{@components.size}")
+        end
+
+        @input_colorspace.num_components.times do |i|
+          comp = @components[i]
+          len = mcu_width64 * comp.vertical_sample * comp.horizontal_sample * mcu_height
+          block[i] = Slice(Int16).new(len, 0)
+        end
+
+        stream = BitStream.new(@succ_high, @succ_low, @spec_start, @spec_end)
+
+        # Resolve the first scan.
+        parse_entropy_coded_data(stream, block)
+
+        marker = stream.marker || raise(DecodeError.new("Marker missing where expected"))
+        stream.marker = nil
+
+        # If the marker is EOI we are done, otherwise keep scanning.
+        while marker != Marker::EOI
+          if marker == Marker::DHT
+            Headers.parse_huffman(self)
+          elsif marker == Marker::SOS
+            Headers.parse_sos(self)
+
+            stream.update_progressive_params(@succ_high, @succ_low, @spec_start, @spec_end)
+
+            parse_entropy_coded_data(stream, block)
+
+            begin
+              marker = get_marker(stream)
+              seen_scans += 1
+              if seen_scans > @max_scans
+                raise DecodeError.new("Too many scans, exceeded limit of #{@max_scans}")
+              end
+              stream.reset
+              next
+            rescue e : DecodeError
+              raise e if e.message.try(&.starts_with?("Too many scans"))
+              break # corrupt/truncated stream — keep what we have
+            end
+          else
+            break
+          end
+
+          begin
+            marker = get_marker(stream)
+          rescue e : DecodeError
+            break
+          end
+        end
+
+        finish_progressive_decoding(block, pixels)
+      end
+
+      def parse_entropy_coded_data(stream : BitStream, block : Array(Slice(Int16))) : Nil
+        stream.reset
+        @components.each { |c| c.dc_pred = 0 }
+
+        if @num_scans > @input_colorspace.num_components
+          raise DecodeError.new("Number of scans #{@num_scans} cannot be greater than number of components, #{@input_colorspace.num_components}")
+        end
+
+        if @num_scans == 1
+          if @spec_end != 0 && @spec_start == 0
+            raise DecodeError.new("Can't merge DC and AC corrupt jpeg")
+          end
+          # Non-interleaved data: one block at a time in trivial
+          # scanline order.
+          k = @z_order[0]
+          if k >= @components.size
+            raise DecodeError.new("Cannot find component #{k}, corrupt image")
+          end
+
+          comp = @components[k]
+          if (comp.component_id == ComponentID::Y &&
+              (comp.vertical_sample != 1 || comp.horizontal_sample != 1)) ||
+             !@is_interleaved
+            mcu_width = (width + 7) // 8
+            mcu_height = (height + 7) // 8
+          else
+            mcu_width = @mcu_x
+            mcu_height = @mcu_y
+          end
+
+          mcu_height.times do |i|
+            mcu_width.times do |j|
+              if @spec_start != 0 && @succ_high == 0 && stream.eob_run > 0
+                # Handle EOB runs.
+                stream.eob_run -= 1
+                next
+              end
+              start = 64 * (j + i * (comp.width_stride // 8))
+              data = block[k][start, 64]
+
+              if @spec_start == 0
+                pos = comp.dc_huff_table & (MAX_COMPONENTS - 1)
+                dc_table = @dc_huffman_tables[pos] ||
+                           raise(DecodeError.new("Huffman table at index #{pos} not initialized"))
+
+                if @succ_high == 0
+                  # First scan for this MCU.
+                  stream.decode_prog_dc_first(@stream, dc_table, data, comp)
+                else
+                  # Refining scan for this MCU.
+                  stream.decode_prog_dc_refine(@stream, data)
+                end
+              else
+                pos = comp.ac_huff_table
+                if pos >= MAX_COMPONENTS
+                  raise DecodeError.new("No huffman table for component: #{pos}")
+                end
+                ac_table = @ac_huffman_tables[pos] ||
+                           raise(DecodeError.new("Huffman table at index #{pos} not initialized"))
+
+                if @succ_high == 0
+                  stream.decode_mcu_ac_first(@stream, ac_table, data)
+                else
+                  stream.decode_mcu_ac_refine(@stream, ac_table, data)
+                end
+              end
+
+              @todo -= 1
+              handle_rst(stream) if @todo == 0
+            end
+          end
+        else
+          if @spec_end != 0
+            raise DecodeError.new("Can't merge dc and AC corrupt jpeg")
+          end
+
+          # Pre-checks (allocation-free inner loop below).
+          @num_scans.times do |k|
+            n = @z_order[k]
+            if n >= @components.size
+              raise DecodeError.new("Cannot find component #{n}, corrupt image")
+            end
+            component = @components[n]
+            if component.dc_huff_table >= MAX_COMPONENTS ||
+               @dc_huffman_tables[component.dc_huff_table].nil?
+              raise DecodeError.new("No huffman table for component:#{component.dc_huff_table}")
+            end
+          end
+
+          # Interleaved scan. Components shall not be interleaved in
+          # progressive mode except for the DC coefficients of the
+          # first scan.
+          @mcu_y.times do |i|
+            @mcu_x.times do |j|
+              @num_scans.times do |k|
+                n = @z_order[k]
+                component = @components[n]
+                huff_table = @dc_huffman_tables[component.dc_huff_table].not_nil!
+
+                component.vertical_sample.times do |v_samp|
+                  component.horizontal_sample.times do |h_samp|
+                    x2 = j * component.horizontal_sample + h_samp
+                    y2 = i * component.vertical_sample + v_samp
+                    position = 64 * (x2 + y2 * component.width_stride // 8)
+
+                    data = block[n][position, 1]
+
+                    if @succ_high == 0
+                      stream.decode_prog_dc_first(@stream, huff_table, data, component)
+                    else
+                      stream.decode_prog_dc_refine(@stream, data)
+                    end
+                  end
+                end
+              end
+              # Wrapping subtraction: underflow gives a huge number that
+              # simply never matches the restart countdown.
+              @todo = @todo &- 1
+              handle_rst(stream) if @todo == 0
+            end
+          end
+        end
+      end
+
+      # Dequantize + IDCT + color convert the accumulated coefficients.
+      def finish_progressive_decoding(block : Array(Slice(Int16)), pixels : Bytes) : Nil
+        mcu_height = @is_interleaved ? @mcu_y : (height + 7) // 8
+
+        upsampler_scratch_size = @is_interleaved ? @components[0].width_stride : 0
+        padded_width = JPEG.calculate_padded_width(width, @sub_sample_ratio)
+
+        upsampler_scratch_space = Slice(Int16).new(upsampler_scratch_size, 0)
+        tmp = Slice(Int32).new(64, 0)
+
+        @components.each do |comp|
+          comp.needed = true
+          comp.raw_coeff = Slice(Int16).new(comp.width_stride * comp.vertical_sample * 8)
+        end
+
+        @pixels_written = 0
+
+        mcu_height.times do |i|
+          @components.each_with_index do |component, position|
+            next unless component.needed
+
+            qt_table = component.quantization_table
+
+            # The component block holds the whole channel; split it
+            # evenly per MCU row.
+            step = block[position].size // mcu_height
+            start = i * step
+
+            slice = block[position][start, step]
+            mcu_x_comp = component.width_stride // 8
+
+            component.vertical_sample.times do |k|
+              mcu_x_comp.times do |j|
+                # After writing a single stride, skip 8 rows.
+                width_stride = k * 8 * component.width_stride
+                blk_start = j * 64 + width_stride
+
+                # Dequantize.
+                64.times do |x|
+                  tmp[x] = slice[blk_start + x] &* qt_table[x]
+                end
+
+                sl = component.raw_coeff[component.idct_pos..]
+                component.idct_pos += 8
+                IDCT.idct_int(tmp, sl, component.width_stride)
+              end
+              # After every write of 8, skip 7: IDCT writes stride-wise.
+              component.idct_pos += 7 * component.width_stride
+            end
+            component.idct_pos = 0
+          end
+
+          post_process(pixels, i, mcu_height, width, padded_width, upsampler_scratch_space)
+        end
+      end
+
+      # Read until a marker or EOF is encountered.
+      private def get_marker(stream : BitStream) : Marker
+        if marker = stream.marker
+          stream.marker = nil
+          return marker
+        end
+
+        until @stream.eof?
+          marker = @stream.get_u8_err
+
+          if marker == 255
+            r = @stream.get_u8_err
+            # 0xFF 0xFF (some images are like that).
+            while r == 255
+              r = @stream.get_u8_err
+            end
+
+            if r != 0
+              return Marker.from_u8(r) ||
+                     raise(DecodeError.new("Unknown marker 0xFF#{r.to_s(16)}"))
+            end
+          end
+        end
+        raise DecodeError.new("Exhausted data")
+      end
+    end
+  end
+end
