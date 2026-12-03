@@ -122,3 +122,43 @@ describe "Images.decode_at_least PNG" do
     f.height.should eq(8)
   end
 end
+
+# tRNS/palette edge needs zlib + crc32 for the in-spec fixture writer.
+require "compress/zlib"
+require "digest/crc32"
+
+describe "Images.decode PNG palette indexes" do
+  it "maps indexes whose triplet multiply passes 255 to the right entry" do
+    # regression: idx * 3 must be Int32 math — a UInt8 multiply wraps
+    # past idx 85 and reads the wrong palette entry (real-world palettes
+    # routinely use indexes up to 255).
+    idxs = Bytes[0_u8, 85_u8, 86_u8, 100_u8, 128_u8, 184_u8, 255_u8]
+    pal = Bytes.new(256 * 3) { |i| (i / 3).to_u8! }
+
+    io = IO::Memory.new
+    io.write(Bytes[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    chunk = Proc(String, Bytes, Nil).new do |t, d|
+      io.write_bytes(d.size.to_u32, IO::ByteFormat::BigEndian)
+      io.write(t.to_slice)
+      io.write(d)
+      io.write(Digest::CRC32.digest(t.to_slice + d))
+    end
+    ihdr = IO::Memory.new
+    ihdr.write_bytes(idxs.size.to_u32, IO::ByteFormat::BigEndian)
+    ihdr.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+    ihdr.write(Bytes[8, 3, 0, 0, 0])
+    chunk.call("IHDR", ihdr.to_slice)
+    chunk.call("PLTE", pal)
+    raw = Bytes[0] + idxs.to_slice # filter 0 + one row of indexes
+    z = IO::Memory.new
+    Compress::Zlib::Writer.open(z) { |w| w.write(raw) }
+    chunk.call("IDAT", z.to_slice)
+    chunk.call("IEND", Bytes.empty)
+
+    frame = Images.decode(io.to_slice).not_nil!
+    idxs.each_with_index do |idx, i|
+      frame.rgba[i * 4].should eq(idx)
+      frame.rgba[i * 4 + 3].should eq(255_u8)
+    end
+  end
+end

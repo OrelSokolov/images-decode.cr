@@ -165,7 +165,7 @@ module Images
         pal_size = pal.size // 3
         i = 0
         while i < n
-          idx = row[i]
+          idx = row[i].to_i # Int32: idx * 3 overflows a byte past idx 85
           if idx >= pal_size
             raise DecodeError.new("png: palette index out of range")
           end
@@ -316,7 +316,7 @@ module Images
           end
         in .indexed?
           if @bit_depth == 8
-            v = row[i]
+            v = row[i].to_i # Int32: v * 3 overflows a byte past idx 85
           else
             depth = @bit_depth
             mask = (1 << depth) - 1
