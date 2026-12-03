@@ -1,8 +1,19 @@
 # Rakefile — images.cr benchmark orchestration.
 #
 #   rake bench:pictures   # (default) C (stb_image) vs Crystal on the
-#                        # ~/Pictures JPEG corpus, target thumbnail
-#                        # 256x256, per-file comparison table
+#                         # ~/Pictures JPEG corpus, target thumbnail
+#                         # 256x256, per-file comparison table
+#   rake bench:formats    # Crystal: multi-format decode of the synthetic
+#                         # 6000x3000 corpus in bench_data/
+#   rake bench:formats_c  # C reference (stb_image / qoi.h), same corpus,
+#                         # same methodology
+#   rake bench:compare    # run both above, join with tools/bench_compare.py
+#                         # into a Crystal/C ratio table
+#   rake bench:jpeg       # quick JPEG decode bench over test_data samples
+#   rake bench:scaled     # scaled decode (thumbnail path) of a real photo
+#   rake bench:corpus     # full test_data/*.jpg throughput
+#
+# bench_data/ must be generated first: python3 tools/gen_bench_images.py
 #
 # Environment knobs:
 #   PICTURES=/path   corpus directory (default ~/Pictures)
@@ -32,6 +43,69 @@ end
 file "#{BUILD}/pictures_bench" =>
       ["tools/pictures_bench.cr", BUILD] + Dir["src/jpeg/**/*.cr"] do |t|
   sh CRYSTAL, "build", "--release", "-o", t.name, "tools/pictures_bench.cr"
+end
+
+file "#{BUILD}/bench_formats_c" =>
+      ["tools/bench_formats.c", BUILD] do |t|
+  sh CC, "-O3", "-o", t.name, "tools/bench_formats.c"
+end
+
+file "#{BUILD}/bench_formats" =>
+      ["tools/bench_formats.cr", BUILD] + Dir["src/**/*.cr"] do |t|
+  sh CRYSTAL, "build", "--release", "-o", t.name, "tools/bench_formats.cr"
+end
+
+# Quick JPEG benches: script name -> rake task suffix + short description.
+QUICK_BENCHES = {
+  "bench"       => ["jpeg",   "quick JPEG decode bench over test_data samples"],
+  "bench_scaled"=> ["scaled", "scaled decode (thumbnail path) of a real photo"],
+  "bench_corpus"=> ["corpus", "full test_data/*.jpg decode throughput"],
+}
+
+QUICK_BENCHES.each do |script, (suffix, blurb)|
+  bin = "#{BUILD}/#{script}"
+  file bin => ["tools/#{script}.cr", BUILD] + Dir["src/**/*.cr"] do |t|
+    sh CRYSTAL, "build", "--release", "-o", t.name, "tools/#{script}.cr"
+  end
+  desc blurb
+  task "bench:#{suffix}" => bin do
+    sh bin
+  end
+end
+
+desc "Synthetic multi-format decode bench (Crystal) over bench_data/"
+task "bench:formats" => "#{BUILD}/bench_formats" do
+  raise "bench_data/ is empty — run: python3 tools/gen_bench_images.py" \
+    if Dir["bench_data/*.{jpg,png,qoi,bmp,gif}"].empty?
+  sh File.expand_path("#{BUILD}/bench_formats", __dir__)
+end
+
+desc "C reference (stb_image / qoi.h) multi-format decode bench"
+task "bench:formats_c" => "#{BUILD}/bench_formats_c" do
+  raise "bench_data/ is empty — run: python3 tools/gen_bench_images.py" \
+    if Dir["bench_data/*.{jpg,png,qoi,bmp,gif}"].empty?
+  sh File.expand_path("#{BUILD}/bench_formats_c", __dir__)
+end
+
+desc "Crystal vs C reference on bench_data/ — Crystal/C ratio table"
+task "bench:compare" =>
+      ["#{BUILD}/bench_formats", "#{BUILD}/bench_formats_c"] do
+  raise "bench_data/ is empty — run: python3 tools/gen_bench_images.py" \
+    if Dir["bench_data/*.{jpg,png,qoi,bmp,gif}"].empty?
+
+  require "tempfile"
+  c_out = Tempfile.new("bench_formats_c")
+  cr_out = Tempfile.new("bench_formats_cr")
+  begin
+    sh "#{File.expand_path("#{BUILD}/bench_formats_c", __dir__)} > #{c_out.path}"
+    sh "#{File.expand_path("#{BUILD}/bench_formats", __dir__)} > #{cr_out.path}"
+    sh "python3 tools/bench_compare.py #{c_out.path} #{cr_out.path}"
+  ensure
+    c_out.close
+    c_out.unlink
+    cr_out.close
+    cr_out.unlink
+  end
 end
 
 def run_tsv(bin, *args)

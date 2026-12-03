@@ -59,47 +59,57 @@ module Images
 
       NMAX = 5552
 
-      # Adler-32 with deferred modulo.
+      # Adler-32 with deferred modulo. The naive loop is a serial
+      # a->b dependency chain (~1 cycle/byte); splitting each block
+      # into 4 contiguous segments processed on independent (a, b)
+      # chains gives 4x the ILP. Chains merge once per block via the
+      # prefix-sum identity
+      #   b += N*a0 + sum_l (m_l*S_<l + Q_l)
+      # where S_<l is the byte sum of the segments before lane l and
+      # Q_l is the lane's accumulated prefix-sum total (its b register).
+      # The merge runs in UInt64: individual terms reach ~1.5e9 and
+      # their sum overflows UInt32.
       def self.adler32(data : Bytes) : UInt32
-        a = 1_u32
-        b = 0_u32
+        a0 = 1_u32
+        b0 = 0_u32
         p = data.to_unsafe
         n = data.size
         while n > 0
           block = n < NMAX ? n : NMAX
           n &-= block
-          while block >= 16
-            # 16 bytes per iteration; wrapping adds stay exact because
-            # NMAX bounds the accumulators below 2^32 (zlib analysis).
-            a &+= p[0]; b &+= a
-            a &+= p[1]; b &+= a
-            a &+= p[2]; b &+= a
-            a &+= p[3]; b &+= a
-            a &+= p[4]; b &+= a
-            a &+= p[5]; b &+= a
-            a &+= p[6]; b &+= a
-            a &+= p[7]; b &+= a
-            a &+= p[8]; b &+= a
-            a &+= p[9]; b &+= a
-            a &+= p[10]; b &+= a
-            a &+= p[11]; b &+= a
-            a &+= p[12]; b &+= a
-            a &+= p[13]; b &+= a
-            a &+= p[14]; b &+= a
-            a &+= p[15]; b &+= a
-            p += 16
-            block &-= 16
+          m = block // 4
+          tail = block &- m &* 4
+
+          a1 = b1 = a2 = b2 = a3 = b3 = a4 = b4 = 0_u32
+          p2 = p + m
+          p3 = p2 + m
+          p4 = p3 + m
+          i = 0
+          while i < m
+            a1 &+= p[i];  b1 &+= a1
+            a2 &+= p2[i]; b2 &+= a2
+            a3 &+= p3[i]; b3 &+= a3
+            a4 &+= p4[i]; b4 &+= a4
+            i &+= 1
           end
-          while block > 0
-            a &+= p[0]
-            b &+= a
-            p += 1
-            block &-= 1
+          j = m
+          while j < m + tail
+            a4 &+= p4[j]
+            b4 &+= a4
+            j &+= 1
           end
-          a %= 65521
-          b %= 65521
+
+          s1 = a1
+          s12 = s1 &+ a2
+          s123 = s12 &+ a3
+          b0 = (b0.to_u64 &+ block.to_u64 &* a0 &+
+                m.to_u64 &* s1 &+ m.to_u64 &* s12 &+
+                (m &+ tail).to_u64 &* s123 &+
+                b1.to_u64 &+ b2.to_u64 &+ b3.to_u64 &+ b4.to_u64).to_u32 % 65521
+          a0 = (a0 &+ s123 &+ a4) % 65521
+          p += block
         end
-        (b << 16) | a
+        (b0 << 16) | a0
       end
     end
   end

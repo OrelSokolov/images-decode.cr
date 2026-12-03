@@ -97,7 +97,19 @@ module Images
             i += 1
           end
         else
+          # Two pixels per u64 store: g * 0x01010101 replicates the
+          # sample across R/G/B; the alpha bytes are OR-ed in.
+          out64 = d.as(Pointer(UInt64))
           i = 0
+          m = n &- 1
+          while i < m
+            g1 = row[i].to_u64
+            g2 = row[i &+ 1].to_u64
+            lo = g1 &* 0x01010101_u64 | 0xFF000000_u64
+            hi = g2 &* 0x01010101_u64 | 0xFF000000_u64
+            out64[i >> 1] = lo | hi << 32
+            i &+= 2
+          end
           while i < n
             g = row[i].to_u32
             out32[i] = 0xFF000000_u32 | (g << 16) | (g << 8) | g
