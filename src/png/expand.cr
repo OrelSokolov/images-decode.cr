@@ -81,33 +81,43 @@ module Images
         end
       end
 
+      # Pixel writes below are packed u32 stores (RGBA in little-endian
+      # byte order = A<<24 | B<<16 | G<<8 | R); the tRNS branch is
+      # hoisted out of the loop instead of tested per pixel.
+
       private def row_gray8(row : Pointer(UInt8), d : Pointer(UInt8),
                             n : Int32) : Nil
         trns = @trns_gray
-        i = 0
-        while i < n
-          g = row[i]
-          o = i &* 4
-          d[o] = g
-          d[o &+ 1] = g
-          d[o &+ 2] = g
-          d[o &+ 3] = (trns && g == trns) ? 0_u8 : 255_u8
-          i += 1
+        out32 = d.as(Pointer(UInt32))
+        if trns
+          i = 0
+          while i < n
+            g = row[i].to_u32
+            out32[i] = g == trns.to_u32 ? (g << 16) | (g << 8) | g : 0xFF000000_u32 | (g << 16) | (g << 8) | g
+            i += 1
+          end
+        else
+          i = 0
+          while i < n
+            g = row[i].to_u32
+            out32[i] = 0xFF000000_u32 | (g << 16) | (g << 8) | g
+            i += 1
+          end
         end
       end
 
       private def row_gray16(row : Pointer(UInt8), d : Pointer(UInt8),
                              n : Int32) : Nil
         trns = @trns_gray
+        out32 = d.as(Pointer(UInt32))
         i = 0
         while i < n
-          hi = row[i &* 2]
-          full = (row[i &* 2].to_i32 << 8) | row[i &* 2 &+ 1]
-          o = i &* 4
-          d[o] = hi
-          d[o &+ 1] = hi
-          d[o &+ 2] = hi
-          d[o &+ 3] = (trns && full == trns) ? 0_u8 : 255_u8
+          hi = row[i &* 2].to_u32
+          if trns && ((hi << 8) | row[i &* 2 &+ 1]) == trns
+            out32[i] = (hi << 16) | (hi << 8) | hi
+          else
+            out32[i] = 0xFF000000_u32 | (hi << 16) | (hi << 8) | hi
+          end
           i += 1
         end
       end
@@ -115,44 +125,47 @@ module Images
       private def row_rgb8(row : Pointer(UInt8), d : Pointer(UInt8),
                            n : Int32) : Nil
         trns = @trns_rgb
-        i = 0
-        while i < n
-          r = row[i &* 3]
-          g = row[i &* 3 &+ 1]
-          b = row[i &* 3 &+ 2]
-          o = i &* 4
-          d[o] = r
-          d[o &+ 1] = g
-          d[o &+ 2] = b
-          if trns && r == trns[0] && g == trns[1] && b == trns[2]
-            d[o &+ 3] = 0_u8
-          else
-            d[o &+ 3] = 255_u8
+        out32 = d.as(Pointer(UInt32))
+        if trns
+          t0 = trns[0].to_u32
+          t1 = trns[1].to_u32
+          t2 = trns[2].to_u32
+          i = 0
+          while i < n
+            r = row[i &* 3].to_u32
+            g = row[i &* 3 &+ 1].to_u32
+            b = row[i &* 3 &+ 2].to_u32
+            out32[i] = (r == t0 && g == t1 && b == t2) ? (b << 16) | (g << 8) | r : 0xFF000000_u32 | (b << 16) | (g << 8) | r
+            i += 1
           end
-          i += 1
+        else
+          i = 0
+          while i < n
+            r = row[i &* 3].to_u32
+            g = row[i &* 3 &+ 1].to_u32
+            b = row[i &* 3 &+ 2].to_u32
+            out32[i] = 0xFF000000_u32 | (b << 16) | (g << 8) | r
+            i += 1
+          end
         end
       end
 
       private def row_rgb16(row : Pointer(UInt8), d : Pointer(UInt8),
                             n : Int32) : Nil
         trns = @trns_rgb
+        out32 = d.as(Pointer(UInt32))
         i = 0
         while i < n
           s = i &* 6
-          r = row[s]
-          g = row[s &+ 2]
-          b = row[s &+ 4]
-          o = i &* 4
-          d[o] = r
-          d[o &+ 1] = g
-          d[o &+ 2] = b
-          if trns
-            fr = (r.to_i32 << 8) | row[s &+ 1]
-            fg = (g.to_i32 << 8) | row[s &+ 3]
-            fb = (b.to_i32 << 8) | row[s &+ 5]
-            d[o &+ 3] = (fr == trns[0] && fg == trns[1] && fb == trns[2]) ? 0_u8 : 255_u8
+          r = row[s].to_u32
+          g = row[s &+ 2].to_u32
+          b = row[s &+ 4].to_u32
+          if trns && ((r << 8) | row[s &+ 1]) == trns[0] &&
+             ((g << 8) | row[s &+ 3]) == trns[1] &&
+             ((b << 8) | row[s &+ 5]) == trns[2]
+            out32[i] = (b << 16) | (g << 8) | r
           else
-            d[o &+ 3] = 255_u8
+            out32[i] = 0xFF000000_u32 | (b << 16) | (g << 8) | r
           end
           i += 1
         end
@@ -160,73 +173,80 @@ module Images
 
       private def row_pal8(row : Pointer(UInt8), d : Pointer(UInt8),
                            n : Int32) : Nil
-        pal = @palette
+        pal = @palette.to_unsafe
         trns = @trns_idx
-        pal_size = pal.size // 3
-        i = 0
-        while i < n
-          idx = row[i].to_i # Int32: idx * 3 overflows a byte past idx 85
-          if idx >= pal_size
-            raise DecodeError.new("png: palette index out of range")
+        pal_size = @palette.size // 3
+        out32 = d.as(Pointer(UInt32))
+        if trns
+          tp = trns.to_unsafe
+          i = 0
+          while i < n
+            idx = row[i].to_i32 # Int32: idx * 3 overflows a byte past idx 85
+            if idx >= pal_size
+              raise DecodeError.new("png: palette index out of range")
+            end
+            p = idx &* 3
+            out32[i] = (tp[idx].to_u32 << 24) | (pal[p &+ 2].to_u32 << 16) |
+                       (pal[p &+ 1].to_u32 << 8) | pal[p].to_u32
+            i += 1
           end
-          o = i &* 4
-          p = idx &* 3
-          d[o] = pal[p]
-          d[o &+ 1] = pal[p &+ 1]
-          d[o &+ 2] = pal[p &+ 2]
-          d[o &+ 3] = trns ? trns.not_nil![idx] : 255_u8
-          i += 1
+        else
+          i = 0
+          while i < n
+            idx = row[i].to_i32 # Int32: idx * 3 overflows a byte past idx 85
+            if idx >= pal_size
+              raise DecodeError.new("png: palette index out of range")
+            end
+            p = idx &* 3
+            out32[i] = 0xFF000000_u32 | (pal[p &+ 2].to_u32 << 16) |
+                       (pal[p &+ 1].to_u32 << 8) | pal[p].to_u32
+            i += 1
+          end
         end
       end
 
       private def row_ga8(row : Pointer(UInt8), d : Pointer(UInt8),
                           n : Int32) : Nil
+        out32 = d.as(Pointer(UInt32))
         i = 0
         while i < n
-          g = row[i &* 2]
-          o = i &* 4
-          d[o] = g
-          d[o &+ 1] = g
-          d[o &+ 2] = g
-          d[o &+ 3] = row[i &* 2 &+ 1]
+          g = row[i &* 2].to_u32
+          a = row[i &* 2 &+ 1].to_u32
+          out32[i] = (a << 24) | (g << 16) | (g << 8) | g
           i += 1
         end
       end
 
       private def row_ga16(row : Pointer(UInt8), d : Pointer(UInt8),
                            n : Int32) : Nil
+        out32 = d.as(Pointer(UInt32))
         i = 0
         while i < n
-          g = row[i &* 4]
-          o = i &* 4
-          d[o] = g
-          d[o &+ 1] = g
-          d[o &+ 2] = g
-          d[o &+ 3] = row[i &* 4 &+ 2]
+          s = i &* 4
+          g = row[s].to_u32
+          a = row[s &+ 2].to_u32
+          out32[i] = (a << 24) | (g << 16) | (g << 8) | g
           i += 1
         end
       end
 
       private def row_rgba8(row : Pointer(UInt8), d : Pointer(UInt8),
                             n : Int32) : Nil
-        i = 0
-        n4 = n &* 4
-        while i < n4
-          d[i] = row[i]
-          i += 1
-        end
+        # Straight copy of already-RGBA8 samples.
+        d.copy_from(row, n &* 4)
       end
 
       private def row_rgba16(row : Pointer(UInt8), d : Pointer(UInt8),
                              n : Int32) : Nil
+        out32 = d.as(Pointer(UInt32))
         i = 0
         while i < n
           s = i &* 8
-          o = i &* 4
-          d[o] = row[s]
-          d[o &+ 1] = row[s &+ 2]
-          d[o &+ 2] = row[s &+ 4]
-          d[o &+ 3] = row[s &+ 6]
+          r = row[s].to_u32
+          g = row[s &+ 2].to_u32
+          b = row[s &+ 4].to_u32
+          a = row[s &+ 6].to_u32
+          out32[i] = (a << 24) | (b << 16) | (g << 8) | r
           i += 1
         end
       end
@@ -237,30 +257,26 @@ module Images
         depth = @bit_depth
         mask = (1 << depth) - 1
         scale = DEPTH_SCALE[depth]
-        pal = @palette
+        pal = @palette.to_unsafe
         trns = @trns_idx
         trns_gray = @trns_gray
-        pal_size = pal.size // 3
+        pal_size = @palette.size // 3
+        out32 = d.as(Pointer(UInt32))
         i = 0
         while i < n
           bitpos = i &* depth
           v = (row[bitpos >> 3] >> (8 - depth - (bitpos & 7))) & mask
-          o = i &* 4
           if palette
             if v >= pal_size
               raise DecodeError.new("png: palette index out of range")
             end
             p = v &* 3
-            d[o] = pal[p]
-            d[o &+ 1] = pal[p &+ 1]
-            d[o &+ 2] = pal[p &+ 2]
-            d[o &+ 3] = trns ? trns.not_nil![v] : 255_u8
+            out32[i] = (trns ? trns.not_nil![v].to_u32 << 24 : 0xFF000000_u32) |
+                       (pal[p &+ 2].to_u32 << 16) | (pal[p &+ 1].to_u32 << 8) |
+                       pal[p].to_u32
           else
-            g = (v * scale).to_u8
-            d[o] = g
-            d[o &+ 1] = g
-            d[o &+ 2] = g
-            d[o &+ 3] = (trns_gray && v == (trns_gray & mask)) ? 0_u8 : 255_u8
+            g = (v * scale).to_u32
+            out32[i] = (trns_gray && v == (trns_gray & mask)) ? (g << 16) | (g << 8) | g : 0xFF000000_u32 | (g << 16) | (g << 8) | g
           end
           i += 1
         end

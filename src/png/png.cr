@@ -191,6 +191,9 @@ module Images
       end
 
       private def concat_idat : Bytes
+        # Single-chunk streams (the common encoder output) skip the
+        # copy entirely and hand the source slice straight to inflate.
+        return @idat_parts[0] if @idat_parts.size == 1
         total = @idat_parts.sum(&.size)
         buf = Bytes.new(total)
         pos = 0

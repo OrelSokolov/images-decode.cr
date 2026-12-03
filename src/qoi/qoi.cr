@@ -90,7 +90,9 @@ module Images
             else # run (0b11xxxxxx): repeat the previous pixel 1..62 times
               run = (b1 & 0x3F).to_i64 &+ 1
               # Long runs fill 4 bytes at a time via a broadcast u32
-              # (little-endian: r first).
+              # (little-endian: r first). The plain 4-byte store loop
+              # auto-vectorizes well; a hand-written u64-broadcast
+              # variant measured ~30% slower on flat content.
               u = (a.to_u32 << 24) | (b.to_u32 << 16) | (g.to_u32 << 8) | r.to_u32
               while run > 0 && out_pos < total
                 dst = outp + out_pos &* 4

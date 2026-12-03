@@ -49,12 +49,29 @@ module Images
 
       private def self.average!(row : Pointer(UInt8), prev : Pointer(UInt8),
                                 n : Int32, bpp : Int32) : Nil
-        i = 0
-        while i < n
-          a = i >= bpp ? row[i - bpp].to_u16 : 0_u16
-          b = prev.null? ? 0_u16 : prev[i].to_u16
-          row[i] = row[i] &+ ((a &+ b) >> 1).to_u8
-          i += 1
+        if prev.null?
+          # First row: b = 0, so only the left neighbor predicts; the
+          # first bpp bytes (a = 0 too) are a no-op.
+          i = bpp
+          while i < n
+            row[i] = row[i] &+ (row[i - bpp] >> 1)
+            i &+= 1
+          end
+        else
+          # Prologue for the first bpp bytes: a = 0, so the predictor
+          # is just b >> 1; the main loop then needs no a/b guards.
+          i = 0
+          lim = {bpp, n}.min
+          while i < lim
+            row[i] = row[i] &+ (prev[i] >> 1)
+            i &+= 1
+          end
+          while i < n
+            a = row[i - bpp].to_u16
+            b = prev[i].to_u16
+            row[i] = row[i] &+ ((a &+ b) >> 1).to_u8
+            i &+= 1
+          end
         end
       end
 
@@ -69,11 +86,18 @@ module Images
           end
           return
         end
+        # Prologue for the first bpp bytes: a = c = 0, so pa = pc = |b|
+        # >= pb = 0 — the predictor is always `b` (an Up step).
         i = 0
+        lim = {bpp, n}.min
+        while i < lim
+          row[i] = row[i] &+ prev[i]
+          i &+= 1
+        end
         while i < n
-          a = i >= bpp ? row[i - bpp].to_i32 : 0
+          a = row[i - bpp].to_i32
           b = prev[i].to_i32
-          c = i >= bpp ? prev[i - bpp].to_i32 : 0
+          c = prev[i - bpp].to_i32
           # |p-a| == |b-c|, |p-b| == |a-c|, |p-c| == |a+b-2c|.
           pa = (b - c).abs
           pb = (a - c).abs

@@ -41,26 +41,50 @@ module Images
 
       # Convert `count` YCbCr samples into RGBA bytes; pointers must
       # cover `count` samples (in) and `count * 4` bytes (out).
-      @[AlwaysInline]
+      # Unrolled two samples per iteration (identical arithmetic; the
+      # tail handles an odd `count`).
       def ycbcr_row(y : Pointer(Int16), cb : Pointer(Int16), cr : Pointer(Int16),
                     output : Pointer(UInt8), count : Int32) : Nil
         out32 = output.as(Pointer(UInt32))
         i = 0
-        while i < count
+        lim = count &- 1
+        while i < lim
           cr_v = cr[i].to_i32 &- 128
           cb_v = cb[i].to_i32 &- 128
+          cr_v1 = cr[i &+ 1].to_i32 &- 128
+          cb_v1 = cb[i &+ 1].to_i32 &- 128
 
           y0 = y[i].to_i32 * Y_CF + YUV_RND
+          y0_1 = y[i &+ 1].to_i32 * Y_CF + YUV_RND
 
           r = (y0 + cr_v * CR_CF) >> YUV_PREC
           g = (y0 + cr_v * C_G_CR_COEF_1 + cb_v * C_G_CB_COEF_2) >> YUV_PREC
           b = (y0 + cb_v * CB_CF) >> YUV_PREC
-
           out32[i] = 0xFF000000_u32 |
                      (clamp32(b).to_u32 << 16) |
                      (clamp32(g).to_u32 << 8) |
                      clamp32(r).to_u32
-          i += 1
+
+          r = (y0_1 + cr_v1 * CR_CF) >> YUV_PREC
+          g = (y0_1 + cr_v1 * C_G_CR_COEF_1 + cb_v1 * C_G_CB_COEF_2) >> YUV_PREC
+          b = (y0_1 + cb_v1 * CB_CF) >> YUV_PREC
+          out32[i &+ 1] = 0xFF000000_u32 |
+                          (clamp32(b).to_u32 << 16) |
+                          (clamp32(g).to_u32 << 8) |
+                          clamp32(r).to_u32
+          i &+= 2
+        end
+        if i < count
+          cr_v = cr[i].to_i32 &- 128
+          cb_v = cb[i].to_i32 &- 128
+          y0 = y[i].to_i32 * Y_CF + YUV_RND
+          r = (y0 + cr_v * CR_CF) >> YUV_PREC
+          g = (y0 + cr_v * C_G_CR_COEF_1 + cb_v * C_G_CB_COEF_2) >> YUV_PREC
+          b = (y0 + cb_v * CB_CF) >> YUV_PREC
+          out32[i] = 0xFF000000_u32 |
+                     (clamp32(b).to_u32 << 16) |
+                     (clamp32(g).to_u32 << 8) |
+                     clamp32(r).to_u32
         end
       end
 

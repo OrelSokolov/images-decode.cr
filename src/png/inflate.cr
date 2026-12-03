@@ -15,22 +15,27 @@ module Images
       FAST_SIZE = 1 << FAST_BITS
       FAST_MASK = FAST_SIZE - 1
 
-      # Length/distance code tables (RFC 1951 §3.2.5).
-      LEN_BASE  = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-                   35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}
-      LEN_EXTRA = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-                   3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}
-      DIST_BASE  = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+      # Length/distance code tables (RFC 1951 §3.2.5). Array constants
+      # (not Tuples) so the hot loop can index them through raw
+      # pointers — runtime Tuple indexing compiles to a case dispatch.
+      LEN_BASE   = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+      LEN_EXTRA  = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+      DIST_BASE  = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
                     193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097,
-                    6145, 8193, 12289, 16385, 24577}
-      DIST_EXTRA = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
-                    8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13}
+                    6145, 8193, 12289, 16385, 24577]
+      DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+                    8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
       # Order in which code-length code lengths are stored (RFC 1951 §3.2.7).
       CLEN_ORDER = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
 
       # Canonical Huffman decoding table. Fast path: index by the next
-      # FAST_BITS stream bits (bit-reversed codes), value = symbol and
-      # code length. Slow path: classic puff-style bit-by-bit walk.
+      # FAST_BITS stream bits (bit-reversed codes); two small flat
+      # tables (u8 length + i16 symbol, 1.5 KB total, L1-resident).
+      # (A single packed `(len<<16)|sym` Int32 table was tried and is
+      # measurably slower: the per-symbol shift/mask costs more than
+      # the second L1 load.) Slow path: classic puff-style bit-by-bit.
       class Huffman
         getter counts : Slice(Int32)   # code length -> count (1..15)
         getter syms : Slice(Int16)     # symbols sorted by (length, symbol)
@@ -91,9 +96,8 @@ module Images
                 # entry repeats with stride 2^len across the table.
                 rev = reverse_bits(code, len)
                 stride = 1 << len
-                count = FAST_SIZE >> len
                 i = rev
-                count.times do
+                (FAST_SIZE >> len).times do
                   @fast_len[i] = len.to_u8
                   @fast_sym[i] = sym
                   i += stride
@@ -359,6 +363,12 @@ module Images
         fd = dist.fast_len.to_unsafe
         fds = dist.fast_sym.to_unsafe
 
+        # Length/distance base+extra tables through raw pointers.
+        len_base = LEN_BASE.to_unsafe
+        len_extra = LEN_EXTRA.to_unsafe
+        dist_base = DIST_BASE.to_unsafe
+        dist_extra = DIST_EXTRA.to_unsafe
+
         out_ptr = @out.to_unsafe
         out_cap = @out.size
         out_limit = out_cap &- 274 # room for a max match + overshoot
@@ -427,8 +437,8 @@ module Images
 
           raise DecodeError.new("inflate: bad length symbol") if sym > 285
           li = sym &- 257
-          len = LEN_BASE[li]
-          extra = LEN_EXTRA[li]
+          len = len_base[li]
+          extra = len_extra[li]
           if extra > 0
             mask = (1_u32 << extra) - 1
             len &+= (bits & mask).to_i32
@@ -473,8 +483,8 @@ module Images
           end
 
           raise DecodeError.new("inflate: bad distance symbol") if dsym > 29
-          len_dist = DIST_BASE[dsym]
-          extra = DIST_EXTRA[dsym]
+          len_dist = dist_base[dsym]
+          extra = dist_extra[dsym]
           if extra > 0
             mask = (1_u32 << extra) - 1
             len_dist &+= (bits & mask).to_i32

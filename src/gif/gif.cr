@@ -245,8 +245,8 @@ module Images
 
           # Root entries: prefixes point nowhere, suffix = index.
           roots = 1 << min_code_size
-          prefixes = Array.new(MAX_CODES, 0)
-          suffixes = Array.new(MAX_CODES, 0_u8)
+          prefixes = Slice(Int32).new(MAX_CODES, 0)
+          suffixes = Slice(UInt8).new(MAX_CODES, 0_u8)
           roots.times do |i|
             prefixes[i] = -1
             suffixes[i] = i.to_u8
@@ -265,7 +265,13 @@ module Images
           code_size = min_code_size + 1
           prev = -1
 
-          stack = Array.new(4096, 0_u8)
+          # Raw pointers for the hot chain-walk/emit loops (no bounds
+          # checks; the table and output slack are pre-sized above).
+          pp = prefixes.to_unsafe
+          sp = suffixes.to_unsafe
+          op = out.to_unsafe
+          stack = Slice(UInt8).new(4096, 0_u8)
+          stk = stack.to_unsafe
 
           while out_pos < expected
             # Read the next code (LSB-first); the last code may sit in
@@ -306,30 +312,30 @@ module Images
             n = 0
             node = entry
             while node >= 0 && n < MAX_CODES
-              stack[n] = suffixes[node]
+              stk[n] = sp[node]
               n += 1
-              node = prefixes[node]
+              node = pp[node]
             end
             if node != -1
               raise DecodeError.new("gif: LZW chain too long")
             end
-            first_char = stack[n - 1]
+            first_char = stk[n - 1]
 
             # Emit (stack is reversed).
             emit = n
             while emit > 0 && out_pos < out.size
-              out[out_pos] = stack[emit - 1]
+              op[out_pos] = stk[emit - 1]
               out_pos += 1
               emit -= 1
             end
             if extra == 1 && out_pos < out.size
-              out[out_pos] = first_char
+              op[out_pos] = first_char
               out_pos += 1
             end
 
             if prev >= 0 && table_size < MAX_CODES
-              prefixes[table_size] = prev
-              suffixes[table_size] = first_char
+              pp[table_size] = prev
+              sp[table_size] = first_char
               table_size += 1
               if table_size == (1 << code_size) && code_size < 12
                 code_size += 1
