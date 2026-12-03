@@ -116,26 +116,64 @@ corrupt image data.
 
 ## Performance
 
-Release-mode scalar decode on Apple Silicon (M-series, 2026);
-`crystal build --release` (see the JPEG table below for the stb_image
-comparison). Corpus numbers are best-of-3 (`tools/bench_corpus.cr`,
-`tools/bench_formats.cr`; warm runs). The JPEG decoder was measured on
-the committed tree; in-progress work in the working tree may shift it.
+The canonical benchmark is synthetic (`tools/gen_bench_images.py` →
+`bench_data/`, not committed): 6000×3000 images of three content
+types — incompressible gray noise, incompressible RGB noise and a
+2×2 checkerboard of huge cells — each in all five formats.
+`tools/bench_formats.cr` (release mode, warm runs, auto-calibrated
+iteration counts, best-of-3):
 
-Reference photo (1510×2048, ~3.1 MP) per codec:
+| format | gray noise | RGB noise | checker |
+|---|---:|---:|---:|
+| BMP | 1600 MP/s | 6687 MP/s | 1600 MP/s |
+| JPEG | 183 MP/s | 149 MP/s | 1250 MP/s |
+| PNG | 310 MP/s | 167 MP/s | 1668 MP/s |
+| QOI | 243 MP/s | 693 MP/s | 8643 MP/s |
+| GIF | 234 MP/s | 223 MP/s | 390 MP/s |
 
-| codec | file | throughput |
-|---|---|---:|
-| BMP (24 bpp) | bmp_real.bmp | ~4800 MP/s |
-| QOI | qoi_real.qoi | ~675 MP/s |
-| JPEG (progressive 4:2:0) | real_full.jpg | ~327 MP/s |
-| GIF (LZW, literal-heavy) | gif_real.gif | ~233 MP/s |
-| PNG (RGB8, zlib) | png_real.png | ~101 MP/s |
+Read it as a content×codec matrix: BMP is bounded by the raw copy
+(24 bpp RGB rows memcpy straight to RGBA); QOI screams on
+run-friendly content and degrades toward ~1 GB/s of pixel output on
+pure noise; JPEG/PNG/GIF decode cost tracks how much entropy the
+encoder actually had to store — the checkerboard collapses all of
+them (flat blocks skip the IDCT, the zlib stream is one repeated
+byte, LZW emits maximal runs).
 
-For scale: image-rs measured libpng at ~208 MP/s and stb_image at ~228
-MP/s on an Apple M4 (2026); those use SIMD-accelerated inflate — this
-PNG decoder is scalar-only, so ~101 MP/s end-to-end (inflate ~400 MB/s
-plus filtering) is within the expected scalar envelope.
+For scale: image-rs measured libpng at ~208 MP/s and stb_image at
+~228 MP/s on an Apple M4 (2026) on photo corpora; those use
+SIMD-accelerated inflate — this PNG decoder is scalar-only (inflate
+~400 MB/s plus filtering), so ~167 MP/s on RGB noise is within the
+expected scalar envelope.
+
+Same corpus, C references vs Crystal (`tools/bench_formats.c`: stb_image
+v2.34 for JPEG/PNG/BMP/GIF, the official qoi.h for QOI; joined by
+`tools/bench_compare.py`; both sides best-of-3):
+
+| format | content | C ref | Crystal | Crystal ÷ C |
+|---|---|---:|---:|---:|
+| BMP | checker | 1278 | 1566 | 1.22× |
+| BMP | gray noise | 1159 | 1580 | 1.36× |
+| BMP | RGB noise | 755 | 3588 | 4.75× |
+| JPEG | checker | 1407 | 1245 | 0.88× |
+| JPEG | gray noise | 147 | 182 | 1.24× |
+| JPEG | RGB noise | 128 | 106 | 0.82× |
+| PNG | checker | 6364 | 1606 | 0.25× |
+| PNG | gray noise | 216 | 286 | 1.32× |
+| PNG | RGB noise | 143 | 166 | 1.16× |
+| QOI | checker | 2068 | 8501 | 4.11× |
+| QOI | gray noise | 251 | 240 | 0.96× |
+| QOI | RGB noise | 937 | 678 | 0.72× |
+| GIF | checker | 260 | 379 | 1.46× |
+| GIF | gray noise | 220 | 230 | 1.04× |
+| GIF | RGB noise | 228 | 149 | 0.65× |
+
+Notes: stb's BMP loader converts per pixel, so Crystal's raw-copy
+paths win big there; qoi.h fills runs one pixel at a time, which the
+broadcast-u32 run path beats 4× on flat content; stb's inflate is
+considerably leaner on a trivial stream (PNG checker), while
+photo/noise-like data lands at 0.7–1.3× — the usual scalar
+managed-vs-C envelope. Run-to-run variance on a shared machine is
+±15-20%; treat the ratios as indicative.
 
 Full JPEG corpus (MP/s, ours ÷ stb in the last column):
 
