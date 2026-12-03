@@ -29,6 +29,14 @@ module Images
     case sniff(bytes)
     when :jpeg
       Images::JPEG.decode(bytes, max_w, max_h)
+    when :png
+      Images::PNG.decode(bytes, max_w, max_h)
+    when :qoi
+      Images::QOI.decode(bytes, max_w, max_h)
+    when :bmp
+      Images::BMP.decode(bytes, max_w, max_h)
+    when :gif
+      Images::GIF.decode(bytes, max_w, max_h)
     else
       nil
     end
@@ -41,6 +49,14 @@ module Images
     case sniff(bytes)
     when :jpeg
       Images::JPEG.decode_at_least(bytes, min_w, min_h)
+    when :png
+      Images::PNG.decode_at_least(bytes, min_w, min_h)
+    when :qoi
+      Images::QOI.decode_at_least(bytes, min_w, min_h)
+    when :bmp
+      Images::BMP.decode_at_least(bytes, min_w, min_h)
+    when :gif
+      Images::GIF.decode_at_least(bytes, min_w, min_h)
     else
       nil
     end
@@ -51,6 +67,14 @@ module Images
     case sniff(bytes)
     when :jpeg
       Images::JPEG.probe(bytes)
+    when :png
+      Images::PNG.probe(bytes)
+    when :qoi
+      Images::QOI.probe(bytes)
+    when :bmp
+      Images::BMP.probe(bytes)
+    when :gif
+      Images::GIF.probe(bytes)
     end
   end
 
@@ -72,6 +96,9 @@ module Images
          bytes[3] == 'F'.ord && bytes[8] == 'W'.ord && bytes[9] == 'E'.ord &&
          bytes[10] == 'B'.ord && bytes[11] == 'P'.ord
       :webp
+    when bytes[0] == 'q'.ord && bytes[1] == 'o'.ord && bytes[2] == 'i'.ord &&
+         bytes[3] == 'f'.ord
+      :qoi
     else
       nil
     end
@@ -79,3 +106,7 @@ module Images
 end
 
 require "./jpeg/jpeg"
+require "./png/png"
+require "./qoi/qoi"
+require "./bmp/bmp"
+require "./gif/gif"

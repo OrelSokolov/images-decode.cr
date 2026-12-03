@@ -1,7 +1,7 @@
 # Scaled-decode conformance: dump RGBA for every corpus file at every
 # forced scale (decoder.scale set directly), for diffing against the
 # PIL/libjpeg references from tools/gen_scaled_ref.py.
-require "../src/images"
+require "../src/images-decode"
 
 corpus = ARGV[0]? || "test_data"
 outdir = ARGV[1]? || "/tmp/scaled_ours"

@@ -1,5 +1,5 @@
 # Full-corpus throughput: images.cr vs stb_image side by side.
-require "../src/images"
+require "../src/images-decode"
 
 files = Dir["test_data/*.jpg"].sort
 

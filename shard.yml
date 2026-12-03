@@ -1,11 +1,11 @@
-name: images
-version: 0.1.0
+name: images-decode
+version: 0.2.0
 crystal: ">= 1.10.0"
 
 description: |
-  Pure Crystal image decoding library. JPEG port of zune-jpeg
-  (Rust, MIT/Apache-2.0/Zlib) with fast scalar IDCT, fancy upsampling
-  and scaled decode for thumbnails.
+  Pure Crystal image decoding library, zero C dependencies. JPEG
+  (zune-jpeg port), PNG (own inflate + filters), QOI, BMP (RLE,
+  bitfields) and GIF (LZW) — all with scaled decode for thumbnails.
 
 authors:
   - Orel Sokolov

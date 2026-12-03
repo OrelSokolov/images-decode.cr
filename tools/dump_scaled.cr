@@ -1,4 +1,4 @@
-require "../src/images"
+require "../src/images-decode"
 
 # Scaled-decode check: decode with max_w/max_h, print dims, dump RGBA.
 path, out_path, max = ARGV

@@ -1,2 +1,2 @@
 require "spec"
-require "../src/images"
+require "../src/images-decode"

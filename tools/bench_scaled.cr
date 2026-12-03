@@ -1,5 +1,5 @@
 # Benchmark: scaled decode of a real photo (thumbnail path).
-require "../src/images"
+require "../src/images-decode"
 
 data = File.read("test_data/real_full.jpg").to_slice
 probe = Images.probe(data).not_nil!

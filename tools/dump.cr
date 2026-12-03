@@ -2,7 +2,7 @@
 # Dump the images.cr decode of a JPEG as raw RGBA for conformance checks.
 # Usage: dump.cr in.jpg out.bin
 
-require "../src/images"
+require "../src/images-decode"
 
 abort "usage: dump.cr in.jpg out.bin" unless ARGV.size == 2
 

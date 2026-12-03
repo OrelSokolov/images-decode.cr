@@ -1,5 +1,5 @@
 # Benchmark: decode a set of JPEGs N times, report MP/s.
-require "../src/images"
+require "../src/images-decode"
 
 files = [
   "test_data/real_full.jpg",    # 1510x2048 progressive 4:2:0 (real photo)
